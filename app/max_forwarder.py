@@ -227,7 +227,30 @@ def _extract_attach_url(attach: dict) -> str | None:
     )
 
 
-async def _download_audio_data(attach: dict, client: MaxClient) -> bytes | None:
+async def _download_audio_data(
+    attach: dict,
+    client: MaxClient,
+    *,
+    chat_id: Any = None,
+    message_id: str | None = None,
+) -> bytes | None:
+    audio_id = _extract_audio_id(attach)
+    download_audio_attachment = getattr(client, "download_audio_attachment", None)
+    if (
+        callable(download_audio_attachment)
+        and audio_id not in (None, "")
+        and chat_id not in (None, "")
+        and message_id
+    ):
+        data = await download_audio_attachment(
+            audio_id=audio_id,
+            chat_id=chat_id,
+            message_id=message_id,
+            token=attach.get("token"),
+        )
+        if data:
+            return data
+
     url = _extract_audio_url(attach, client) or _extract_attach_url(attach)
     result = await client.download_file_result(url) if url else None
     return result.data if result else None
@@ -257,7 +280,86 @@ def _extract_video_id(attach: dict) -> Any:
         value = attach.get(key)
         if value not in (None, ""):
             return value
+    value = _find_first_value(attach, {"videoid", "video_id"})
+    if value not in (None, ""):
+        return value
     return None
+
+
+def _extract_audio_id(attach: dict) -> Any:
+    for key in ("audioId", "voiceId"):
+        value = attach.get(key)
+        if value not in (None, ""):
+            return value
+    value = _find_first_value(attach, {"audioid", "audio_id", "voiceid", "voice_id"})
+    if value not in (None, ""):
+        return value
+    if _has_audio_marker_key(attach):
+        return attach.get("id")
+    return None
+
+
+def _is_video_url(url: str) -> bool:
+    parsed = urlparse(url)
+    host = (parsed.hostname or "").lower().rstrip(".")
+    path = (parsed.path or "").lower()
+    if host.endswith(".okcdn.ru") and host.startswith("maxvd"):
+        return True
+    return path.endswith((".mp4", ".mov", ".mkv", ".webm", ".avi"))
+
+
+def _first_video_url(value: Any, *, key_hint: str = "") -> str | None:
+    if isinstance(value, str):
+        if value.startswith("http") and ("mp4" in key_hint.lower() or "video" in key_hint.lower() or _is_video_url(value)):
+            return value
+        return None
+
+    if isinstance(value, dict):
+        for key in (
+            "mp4Url",
+            "mp4",
+            "videoUrl",
+            "video_url",
+            "downloadUrl",
+            "download",
+            "url",
+            "src",
+            "urls",
+        ):
+            result = _first_video_url(value.get(key), key_hint=f"{key_hint}.{key}" if key_hint else key)
+            if result:
+                return result
+        for key, nested in value.items():
+            result = _first_video_url(nested, key_hint=f"{key_hint}.{key}" if key_hint else str(key))
+            if result:
+                return result
+
+    if isinstance(value, list):
+        for nested in value:
+            result = _first_video_url(nested, key_hint=key_hint)
+            if result:
+                return result
+
+    return None
+
+
+def _is_video_attach(attach: dict) -> bool:
+    atype = str(attach.get("_type", "")).upper()
+    if atype == "VIDEO":
+        return True
+    if atype != "UNSUPPORTED":
+        return False
+    explicit_video_id = attach.get("videoId")
+    if explicit_video_id in (None, ""):
+        explicit_video_id = _find_first_value(attach, {"videoid", "video_id"})
+    return explicit_video_id not in (None, "") or _first_video_url(attach) is not None
+
+
+def _video_filename(attach: dict, video_id: Any = None) -> str:
+    if attach.get("name"):
+        return str(attach["name"])
+    raw_id = video_id if video_id not in (None, "") else attach.get("photoId") or attach.get("id")
+    return f"video-{raw_id}.mp4" if raw_id not in (None, "") else "video.mp4"
 
 
 async def _hydrate_file_attach_url(
@@ -412,6 +514,77 @@ async def _send_downloaded_file(
     )
 
 
+async def _send_video_attach(
+    attach: dict,
+    client: MaxClient,
+    sender: Any,
+    header_text: str,
+    *,
+    chat_id: Any = None,
+    message_id: str | None = None,
+    message_thread_id: int | None = None,
+    reply_to_message_id: int | None = None,
+    raise_bad_request: bool = False,
+):
+    video_id = _extract_video_id(attach)
+    preview_url = (
+        _first_http_url(attach.get("thumbnail"))
+        or _first_http_url(attach.get("preview"))
+        or _first_http_url(attach.get("previewData"))
+    )
+    direct_url = _first_video_url(attach)
+    data: bytes | None = None
+    preview_bytes: bytes | None = None
+
+    if direct_url:
+        data = await client.download_file(direct_url)
+
+    resolve_video_attachment = getattr(client, "resolve_video_attachment", None)
+    if (
+        data is None
+        and callable(resolve_video_attachment)
+        and video_id not in (None, "")
+        and chat_id not in (None, "")
+        and message_id
+    ):
+        outcome = await resolve_video_attachment(
+            video_id=video_id,
+            chat_id=chat_id,
+            message_id=message_id,
+            token=attach.get("token"),
+            preview_url=preview_url,
+        )
+        data = outcome.video_bytes
+        preview_bytes = outcome.preview_bytes
+
+    if data:
+        return await sender.send_video(
+            data,
+            caption=header_text,
+            filename=_video_filename(attach, video_id),
+            message_thread_id=message_thread_id,
+            reply_to_message_id=reply_to_message_id,
+            raise_bad_request=raise_bad_request,
+        )
+
+    if preview_bytes is None and preview_url:
+        preview_bytes = await client.download_file(preview_url)
+    if preview_bytes:
+        return await sender.send_photo(
+            preview_bytes,
+            caption=f"{header_text}\n<i>{escape(VIDEO_WS_UNAVAILABLE_CAPTION)}</i>",
+            message_thread_id=message_thread_id,
+            reply_to_message_id=reply_to_message_id,
+            raise_bad_request=raise_bad_request,
+        )
+    return await sender.send(
+        f"{header_text}\n<i>{escape(VIDEO_WS_UNAVAILABLE_CAPTION)}</i>",
+        message_thread_id=message_thread_id,
+        reply_to_message_id=reply_to_message_id,
+        raise_bad_request=raise_bad_request,
+    )
+
+
 async def _send_attach(
     attach: dict,
     client: MaxClient,
@@ -431,6 +604,19 @@ async def _send_attach(
         return None
 
     if atype == "PHOTO":
+        mp4_url = _first_video_url({"mp4Url": attach.get("mp4Url")})
+        if mp4_url:
+            data = await client.download_file(mp4_url)
+            if data:
+                return await sender.send_video(
+                    data,
+                    caption=header_text,
+                    filename=_video_filename(attach),
+                    message_thread_id=message_thread_id,
+                    reply_to_message_id=reply_to_message_id,
+                    raise_bad_request=raise_bad_request,
+                )
+
         url = _extract_attach_url(attach) or _extract_photo_url(attach)
         if not url:
             log.warning("PHOTO attach has no URL: %s", attach)
@@ -451,50 +637,14 @@ async def _send_attach(
             raise_bad_request=raise_bad_request,
         )
 
-    if atype == "VIDEO":
-        video_id = _extract_video_id(attach)
-        preview_url = _first_http_url(attach.get("thumbnail"))
-        data: bytes | None = None
-        preview_bytes: bytes | None = None
-        resolve_video_attachment = getattr(client, "resolve_video_attachment", None)
-        if (
-            callable(resolve_video_attachment)
-            and video_id not in (None, "")
-            and chat_id not in (None, "")
-            and message_id
-        ):
-            outcome = await resolve_video_attachment(
-                video_id=video_id,
-                chat_id=chat_id,
-                message_id=message_id,
-                token=attach.get("token"),
-                preview_url=preview_url,
-            )
-            data = outcome.video_bytes
-            preview_bytes = outcome.preview_bytes
-
-        if data:
-            filename = attach.get("name") or (f"video-{video_id}.mp4" if video_id not in (None, "") else "video.mp4")
-            return await sender.send_video(
-                data,
-                caption=header_text,
-                filename=filename,
-                message_thread_id=message_thread_id,
-                reply_to_message_id=reply_to_message_id,
-                raise_bad_request=raise_bad_request,
-            )
-        if preview_bytes is None and preview_url:
-            preview_bytes = await client.download_file(preview_url)
-        if preview_bytes:
-            return await sender.send_photo(
-                preview_bytes,
-                caption=f"{header_text}\n<i>{escape(VIDEO_WS_UNAVAILABLE_CAPTION)}</i>",
-                message_thread_id=message_thread_id,
-                reply_to_message_id=reply_to_message_id,
-                raise_bad_request=raise_bad_request,
-            )
-        return await sender.send(
-            f"{header_text}\n<i>{escape(VIDEO_WS_UNAVAILABLE_CAPTION)}</i>",
+    if _is_video_attach(attach):
+        return await _send_video_attach(
+            attach,
+            client,
+            sender,
+            header_text,
+            chat_id=chat_id,
+            message_id=message_id,
             message_thread_id=message_thread_id,
             reply_to_message_id=reply_to_message_id,
             raise_bad_request=raise_bad_request,
@@ -532,7 +682,7 @@ async def _send_attach(
         )
 
     if _is_audio_attach(attach, client):
-        data = await _download_audio_data(attach, client)
+        data = await _download_audio_data(attach, client, chat_id=chat_id, message_id=message_id)
         if data:
             return await sender.send_voice(
                 data,
