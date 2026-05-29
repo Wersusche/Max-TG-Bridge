@@ -3,6 +3,7 @@
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
+from telegram.error import BadRequest
 
 from app.tg_sender import TelegramSender
 
@@ -83,6 +84,22 @@ async def test_send_voice_passes_message_thread_id():
     await sender.send_voice(b"data", message_thread_id=99)
 
     assert sender._bot.send_voice.await_args.kwargs["message_thread_id"] == 99
+
+
+@pytest.mark.asyncio
+async def test_send_voice_falls_back_to_document_when_voice_and_audio_fail():
+    sender = _make_sender()
+    sender._bot.send_voice = AsyncMock(side_effect=BadRequest("wrong file identifier"))
+    sender._bot.send_audio = AsyncMock(side_effect=BadRequest("wrong file identifier"))
+    sender._bot.send_document = AsyncMock(return_value="ok")
+
+    result = await sender.send_voice(b"data", message_thread_id=99)
+
+    assert result == "ok"
+    sender._bot.send_voice.assert_awaited_once()
+    sender._bot.send_audio.assert_awaited_once()
+    sender._bot.send_document.assert_awaited_once()
+    assert sender._bot.send_document.await_args.kwargs["message_thread_id"] == 99
 
 
 @pytest.mark.asyncio

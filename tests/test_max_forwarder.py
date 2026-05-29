@@ -121,6 +121,96 @@ async def test_forward_max_audio_sends_voice_when_download_retry_succeeds(tmp_pa
 
 
 @pytest.mark.asyncio
+async def test_forward_max_unsupported_audio_uses_direct_audio_url(tmp_path):
+    sender = _make_media_sender()
+    resolver = _make_resolver()
+    audio_url = (
+        "https://a.oneme.ru/audio?cid=ODMwNjgwMzk5OTQ0&userId=MjUyNzUxMzk0"
+        "&expires=1780123835886&clientType=38&signatureToken=voice-token"
+    )
+    client = SimpleNamespace(
+        download_file_result=AsyncMock(return_value=DownloadResult(data=b"voice-bytes", status=206, used_authorization=False)),
+        download_file=AsyncMock(return_value=None),
+    )
+    store = MessageStore(str(tmp_path / "messages.sqlite3"))
+
+    try:
+        msg = MaxMessage(
+            chat_id=42,
+            sender_id=7,
+            text="",
+            message_id="max-audio-unsupported",
+            attaches=[
+                {
+                    "_type": "UNSUPPORTED",
+                    "payload": {"audio": {"url": audio_url}},
+                }
+            ],
+        )
+
+        await forward_max_message(
+            msg,
+            client=client,
+            sender=sender,
+            resolver=resolver,
+            message_store=store,
+        )
+
+        client.download_file_result.assert_awaited_once_with(audio_url)
+        assert sender.send_voice.await_count == 1
+        assert sender.send_voice.await_args.args[0] == b"voice-bytes"
+        assert sender.send.await_count == 0
+    finally:
+        store.close()
+
+
+@pytest.mark.asyncio
+async def test_forward_max_unsupported_audio_builds_download_url_from_fields(tmp_path):
+    sender = _make_media_sender()
+    resolver = _make_resolver()
+    client = SimpleNamespace(
+        _my_id=252751394,
+        download_file_result=AsyncMock(return_value=DownloadResult(data=b"voice-bytes", status=206, used_authorization=False)),
+        download_file=AsyncMock(return_value=None),
+    )
+    store = MessageStore(str(tmp_path / "messages.sqlite3"))
+
+    try:
+        msg = MaxMessage(
+            chat_id=42,
+            sender_id=7,
+            text="",
+            message_id="max-audio-built",
+            attaches=[
+                {
+                    "_type": "UNSUPPORTED",
+                    "audioId": 830672011336,
+                    "expires": 1780124355478,
+                    "signatureToken": "voice-token",
+                }
+            ],
+        )
+
+        await forward_max_message(
+            msg,
+            client=client,
+            sender=sender,
+            resolver=resolver,
+            message_store=store,
+        )
+
+        client.download_file_result.assert_awaited_once_with(
+            "https://a.oneme.ru/audio?cid=ODMwNjcyMDExMzM2&userId=MjUyNzUxMzk0"
+            "&expires=1780124355478&clientType=38&signatureToken=voice-token"
+        )
+        assert sender.send_voice.await_count == 1
+        assert sender.send_voice.await_args.args[0] == b"voice-bytes"
+        assert sender.send.await_count == 0
+    finally:
+        store.close()
+
+
+@pytest.mark.asyncio
 async def test_forward_max_audio_falls_back_to_text_when_download_retry_fails(tmp_path):
     sender = _make_media_sender(send_message_id=7201)
     resolver = _make_resolver()

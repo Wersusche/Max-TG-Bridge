@@ -1,8 +1,10 @@
 from __future__ import annotations
 
+import base64
 import logging
 from html import escape
 from typing import Any
+from urllib.parse import urlencode, urlparse
 
 from telegram.error import BadRequest
 
@@ -18,6 +20,8 @@ log = logging.getLogger(__name__)
 
 PHOTO_EXTENSIONS = {".jpg", ".jpeg", ".png", ".gif", ".webp", ".bmp"}
 VIDEO_EXTENSIONS = {".mp4", ".mov", ".avi", ".mkv", ".webm"}
+MAX_AUDIO_DOWNLOAD_URL = "https://a.oneme.ru/audio"
+MAX_AUDIO_CLIENT_TYPE = "38"
 VIDEO_WS_UNAVAILABLE_CAPTION = "[видео недоступно через websocket]"
 
 
@@ -73,6 +77,145 @@ def _first_http_url(value: Any) -> str | None:
     return None
 
 
+def _is_audio_url(url: str) -> bool:
+    parsed = urlparse(url)
+    host = (parsed.hostname or "").lower().rstrip(".")
+    path = (parsed.path or "").lower()
+    if host == "a.oneme.ru" and path == "/audio":
+        return True
+    return path.endswith((".ogg", ".oga", ".opus", ".mp3", ".m4a", ".aac", ".wav", ".webm"))
+
+
+def _first_audio_url(value: Any) -> str | None:
+    if isinstance(value, str):
+        if value.startswith("http") and _is_audio_url(value):
+            return value
+        return None
+
+    if isinstance(value, dict):
+        for key in (
+            "audioUrl",
+            "audio_url",
+            "voiceUrl",
+            "voice_url",
+            "url",
+            "downloadUrl",
+            "download",
+            "audio",
+            "voice",
+            "ogg",
+            "opus",
+            "m4a",
+            "mp3",
+            "src",
+            "urls",
+        ):
+            result = _first_audio_url(value.get(key))
+            if result:
+                return result
+        for nested in value.values():
+            result = _first_audio_url(nested)
+            if result:
+                return result
+
+    if isinstance(value, list):
+        for nested in value:
+            result = _first_audio_url(nested)
+            if result:
+                return result
+
+    return None
+
+
+def _find_first_value(value: Any, keys: set[str]) -> Any:
+    if isinstance(value, dict):
+        for key, nested in value.items():
+            if str(key).lower() in keys and nested not in (None, ""):
+                return nested
+        for nested in value.values():
+            result = _find_first_value(nested, keys)
+            if result not in (None, ""):
+                return result
+
+    if isinstance(value, list):
+        for nested in value:
+            result = _find_first_value(nested, keys)
+            if result not in (None, ""):
+                return result
+
+    return None
+
+
+def _has_audio_marker_key(value: Any) -> bool:
+    if isinstance(value, dict):
+        for key, nested in value.items():
+            key_lower = str(key).lower()
+            if "audio" in key_lower or "voice" in key_lower or "waveform" in key_lower:
+                return True
+            if _has_audio_marker_key(nested):
+                return True
+
+    if isinstance(value, list):
+        return any(_has_audio_marker_key(nested) for nested in value)
+
+    return False
+
+
+def _base64_query_value(value: Any) -> str | None:
+    if value in (None, ""):
+        return None
+    text = str(value).strip()
+    if not text:
+        return None
+    if not text.isdigit():
+        return text
+    return base64.b64encode(text.encode("utf-8")).decode("ascii").rstrip("=")
+
+
+def _build_audio_download_url(attach: dict, client: MaxClient) -> str | None:
+    raw_cid = _find_first_value(attach, {"cid", "audioid", "audio_id", "voiceid", "voice_id"})
+    if raw_cid in (None, ""):
+        raw_cid = attach.get("id") if _has_audio_marker_key(attach) else None
+
+    raw_user_id = _find_first_value(attach, {"userid", "user_id"})
+    if raw_user_id in (None, ""):
+        raw_user_id = getattr(client, "_my_id", None)
+
+    expires = _find_first_value(attach, {"expires", "expire", "expiration"})
+    signature_token = _find_first_value(attach, {"signaturetoken", "signature_token", "sign", "signature"})
+    if signature_token in (None, "") and _has_audio_marker_key(attach):
+        signature_token = _find_first_value(attach, {"token"})
+
+    cid = _base64_query_value(raw_cid)
+    user_id = _base64_query_value(raw_user_id)
+    if not cid or not user_id or expires in (None, "") or signature_token in (None, ""):
+        return None
+
+    query = urlencode(
+        {
+            "cid": cid,
+            "userId": user_id,
+            "expires": str(expires),
+            "clientType": str(_find_first_value(attach, {"clienttype", "client_type"}) or MAX_AUDIO_CLIENT_TYPE),
+            "signatureToken": str(signature_token),
+        }
+    )
+    return f"{MAX_AUDIO_DOWNLOAD_URL}?{query}"
+
+
+def _extract_audio_url(attach: dict, client: MaxClient) -> str | None:
+    return _first_audio_url(attach) or _build_audio_download_url(attach, client)
+
+
+def _is_audio_attach(attach: dict, client: MaxClient) -> bool:
+    atype = str(attach.get("_type", "")).upper()
+    if atype in {"AUDIO", "VOICE"}:
+        return True
+    if atype != "UNSUPPORTED":
+        return False
+    return _extract_audio_url(attach, client) is not None or _has_audio_marker_key(attach)
+
+
 def _extract_attach_url(attach: dict) -> str | None:
     return _first_http_url(
         {
@@ -85,7 +228,7 @@ def _extract_attach_url(attach: dict) -> str | None:
 
 
 async def _download_audio_data(attach: dict, client: MaxClient) -> bytes | None:
-    url = _extract_attach_url(attach)
+    url = _extract_audio_url(attach, client) or _extract_attach_url(attach)
     result = await client.download_file_result(url) if url else None
     return result.data if result else None
 
@@ -388,7 +531,7 @@ async def _send_attach(
             raise_bad_request=raise_bad_request,
         )
 
-    if atype == "AUDIO":
+    if _is_audio_attach(attach, client):
         data = await _download_audio_data(attach, client)
         if data:
             return await sender.send_voice(
@@ -472,7 +615,7 @@ async def _send_attach(
             raise_bad_request=raise_bad_request,
         )
 
-    log.info("Unknown attach type %s, sending as info", atype)
+    log.info("Unknown attach type %s keys=%s, sending as info", atype, list(attach.keys()))
     return await sender.send(
         f"{header_text}\n<i>[вложение: {escape(atype or 'unknown')}]</i>",
         message_thread_id=message_thread_id,

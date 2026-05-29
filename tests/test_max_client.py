@@ -1307,6 +1307,35 @@ class TestSendHelpers:
         assert third_kwargs["headers"]["Range"] == "bytes=0-"
 
     @pytest.mark.asyncio
+    async def test_download_file_result_retries_signature_token_media_with_range(self):
+        client = MaxClient(token="tok", device_id="dev")
+        session = _FakeSession(
+            [
+                _FakeResponse(status=400, text="bad signed request"),
+                _FakeResponse(status=400, text="still bad"),
+                _FakeResponse(status=206, body=b"OggSvoice", headers={"Content-Type": "audio/ogg"}),
+            ]
+        )
+
+        url = "https://a.oneme.ru/audio?cid=abc&userId=user&expires=1&clientType=38&signatureToken=sig-token"
+        with patch("app.max_client.aiohttp.ClientSession", return_value=session):
+            result = await client.download_file_result(url)
+
+        assert result.data == b"OggSvoice"
+        assert result.status == 206
+        assert result.used_authorization is False
+        assert len(session.calls) == 3
+        _, first_kwargs = session.calls[0]
+        _, second_kwargs = session.calls[1]
+        _, third_kwargs = session.calls[2]
+        assert first_kwargs["headers"]["Authorization"] == "tok"
+        assert "Origin" not in first_kwargs["headers"]
+        assert "Referer" not in first_kwargs["headers"]
+        assert "Authorization" not in second_kwargs["headers"]
+        assert "Authorization" not in third_kwargs["headers"]
+        assert third_kwargs["headers"]["Range"] == "bytes=0-"
+
+    @pytest.mark.asyncio
     async def test_download_file_skips_authorization_for_external_urls(self):
         client = MaxClient(token="tok", device_id="dev")
         session = _FakeSession(_FakeResponse(status=200, body=b"file-bytes"))
