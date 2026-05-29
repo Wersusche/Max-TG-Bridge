@@ -13,6 +13,14 @@ TG_CAPTION_MAX = 1024
 MAX_RETRIES = 3
 
 
+def _is_missing_topic_error(exc: BadRequest) -> bool:
+    text = str(exc).lower()
+    return (
+        "message thread" in text
+        and ("not found" in text or "invalid" in text or "topic" in text)
+    ) or ("topic" in text and ("not found" in text or "deleted" in text))
+
+
 class TelegramSender:
     def __init__(self, token: str, chat_id: str):
         self._bot = Bot(token=token)
@@ -60,6 +68,15 @@ class TelegramSender:
                     return None
                 await asyncio.sleep(2 * attempt)
         return None
+
+    async def _retry_media_fallback(self, coro_factory, *, raise_bad_request: bool = False):
+        try:
+            return await self._retry(coro_factory, raise_bad_request=raise_bad_request)
+        except BadRequest as exc:
+            if _is_missing_topic_error(exc):
+                raise
+            log.info("Telegram rejected media upload, trying fallback: %s", exc)
+            return None
 
     async def send(
         self,
@@ -173,7 +190,7 @@ class TelegramSender:
         raise_bad_request: bool = False,
     ):
         caption = self._truncate_caption(caption)
-        result = await self._retry(
+        result = await self._retry_media_fallback(
             lambda: self._bot.send_voice(
                 chat_id=self._chat_id,
                 voice=InputFile(io.BytesIO(data), filename="voice.ogg"),
@@ -188,10 +205,25 @@ class TelegramSender:
         )
         if result is None:
             log.info("send_voice failed, falling back to send_audio")
-            return await self._retry(
+            result = await self._retry_media_fallback(
                 lambda: self._bot.send_audio(
                     chat_id=self._chat_id,
-                    audio=InputFile(io.BytesIO(data), filename="audio.m4a"),
+                    audio=InputFile(io.BytesIO(data), filename="audio.ogg"),
+                    caption=caption or None,
+                    parse_mode=ParseMode.HTML,
+                    reply_markup=reply_markup,
+                    message_thread_id=message_thread_id,
+                    reply_to_message_id=reply_to_message_id,
+                    allow_sending_without_reply=True if reply_to_message_id is not None else None,
+                ),
+                raise_bad_request=raise_bad_request,
+            )
+        if result is None:
+            log.info("send_audio failed, falling back to send_document")
+            return await self._retry_media_fallback(
+                lambda: self._bot.send_document(
+                    chat_id=self._chat_id,
+                    document=InputFile(io.BytesIO(data), filename="voice.ogg"),
                     caption=caption or None,
                     parse_mode=ParseMode.HTML,
                     reply_markup=reply_markup,

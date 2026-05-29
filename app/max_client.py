@@ -81,7 +81,10 @@ _CMD_ERROR_MARKER = "__cmd_error__"
 _ATTACHMENT_NOT_READY_CODE = "attachment.not.ready"
 _DOCUMENT_READY_RETRY_DELAYS = (0.5, 1.0, 2.0, 4.0)
 _MAX_MEDIA_HOST_SUFFIXES = ("okcdn.ru", "mycdn.me", "max.ru", "oneme.ru")
-_SIGNED_MEDIA_QUERY_KEYS = frozenset({"expires", "sig"})
+_SIGNED_MEDIA_QUERY_KEY_SETS = (
+    frozenset({"expires", "sig"}),
+    frozenset({"expires", "signaturetoken"}),
+)
 _VIDEO_FAILURE_REASON_PRIORITY = (
     "okru_metadata_no_playable_url",
     "ws_external_ok_guest_page",
@@ -625,7 +628,7 @@ class MaxClient:
             return False
 
         query_keys = {key.lower() for key, _ in parse_qsl(urlparse(url).query, keep_blank_values=True)}
-        return _SIGNED_MEDIA_QUERY_KEYS.issubset(query_keys)
+        return any(required_keys.issubset(query_keys) for required_keys in _SIGNED_MEDIA_QUERY_KEY_SETS)
 
     def _download_headers(self, url: str, *, use_authorization: bool | None = None) -> tuple[dict[str, str], bool]:
         headers = self._page_headers_for_url(url)
