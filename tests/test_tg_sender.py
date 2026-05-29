@@ -77,6 +77,20 @@ async def test_send_video_passes_message_thread_id():
 
 
 @pytest.mark.asyncio
+async def test_send_video_falls_back_to_document_when_video_fails():
+    sender = _make_sender()
+    sender._bot.send_video = AsyncMock(side_effect=BadRequest("wrong file identifier"))
+    sender._bot.send_document = AsyncMock(return_value="ok")
+
+    result = await sender.send_video(b"data", filename="clip.mp4", message_thread_id=99)
+
+    assert result == "ok"
+    sender._bot.send_video.assert_awaited_once()
+    sender._bot.send_document.assert_awaited_once()
+    assert sender._bot.send_document.await_args.kwargs["message_thread_id"] == 99
+
+
+@pytest.mark.asyncio
 async def test_send_voice_passes_message_thread_id():
     sender = _make_sender()
     sender._bot.send_voice = AsyncMock(return_value="ok")

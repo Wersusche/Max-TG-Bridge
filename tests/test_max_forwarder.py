@@ -211,6 +211,54 @@ async def test_forward_max_unsupported_audio_builds_download_url_from_fields(tmp
 
 
 @pytest.mark.asyncio
+async def test_forward_max_unsupported_audio_uses_websocket_resolver(tmp_path):
+    sender = _make_media_sender()
+    resolver = _make_resolver()
+    client = SimpleNamespace(
+        download_audio_attachment=AsyncMock(return_value=b"voice-bytes"),
+        download_file_result=AsyncMock(),
+        download_file=AsyncMock(return_value=None),
+    )
+    store = MessageStore(str(tmp_path / "messages.sqlite3"))
+
+    try:
+        msg = MaxMessage(
+            chat_id=42,
+            sender_id=7,
+            text="",
+            message_id="max-audio-ws",
+            attaches=[
+                {
+                    "_type": "UNSUPPORTED",
+                    "audioId": 830672011336,
+                    "token": "voice-token",
+                }
+            ],
+        )
+
+        await forward_max_message(
+            msg,
+            client=client,
+            sender=sender,
+            resolver=resolver,
+            message_store=store,
+        )
+
+        client.download_audio_attachment.assert_awaited_once_with(
+            audio_id=830672011336,
+            chat_id=42,
+            message_id="max-audio-ws",
+            token="voice-token",
+        )
+        client.download_file_result.assert_not_called()
+        assert sender.send_voice.await_count == 1
+        assert sender.send_voice.await_args.args[0] == b"voice-bytes"
+        assert sender.send.await_count == 0
+    finally:
+        store.close()
+
+
+@pytest.mark.asyncio
 async def test_forward_max_audio_falls_back_to_text_when_download_retry_fails(tmp_path):
     sender = _make_media_sender(send_message_id=7201)
     resolver = _make_resolver()
@@ -477,6 +525,43 @@ async def test_forward_max_file_routes_image_extension_to_photo():
 
 
 @pytest.mark.asyncio
+async def test_forward_max_photo_with_mp4_url_sends_video():
+    sender = _make_media_sender()
+    resolver = _make_resolver()
+    client = SimpleNamespace(
+        download_file=AsyncMock(return_value=b"video-bytes"),
+    )
+
+    msg = MaxMessage(
+        chat_id=42,
+        sender_id=7,
+        text="",
+        message_id="max-photo-video",
+        attaches=[
+            {
+                "_type": "PHOTO",
+                "photoId": 123,
+                "baseUrl": "https://example.com/preview.jpg",
+                "mp4Url": "https://maxvd692.okcdn.ru/?expires=1&type=0&sig=abc&id=123",
+            }
+        ],
+    )
+
+    await forward_max_message(
+        msg,
+        client=client,
+        sender=sender,
+        resolver=resolver,
+    )
+
+    client.download_file.assert_awaited_once_with("https://maxvd692.okcdn.ru/?expires=1&type=0&sig=abc&id=123")
+    sender.send_video.assert_awaited_once()
+    assert sender.send_video.await_args.args[0] == b"video-bytes"
+    assert sender.send_video.await_args.kwargs["filename"] == "video-123.mp4"
+    sender.send_photo.assert_not_awaited()
+
+
+@pytest.mark.asyncio
 async def test_forward_max_video_hydrates_video_from_websocket_lookup():
     sender = _make_media_sender()
     resolver = _make_resolver()
@@ -517,6 +602,50 @@ async def test_forward_max_video_hydrates_video_from_websocket_lookup():
     sender.send_video.assert_awaited_once()
     assert sender.send_video.await_args.args[0] == b"video-bytes"
     assert sender.send_video.await_args.kwargs["filename"] == "video-77.mp4"
+    sender.send_photo.assert_not_awaited()
+    assert sender.send.await_count == 0
+
+
+@pytest.mark.asyncio
+async def test_forward_max_unsupported_video_uses_websocket_lookup():
+    sender = _make_media_sender()
+    resolver = _make_resolver()
+    client = SimpleNamespace(
+        resolve_video_attachment=AsyncMock(return_value=VideoDownloadOutcome(video_bytes=b"video-bytes")),
+        download_file=AsyncMock(return_value=b"unused"),
+    )
+
+    msg = MaxMessage(
+        chat_id=42,
+        sender_id=7,
+        text="",
+        message_id="max-video-unsupported",
+        attaches=[
+            {
+                "_type": "UNSUPPORTED",
+                "videoId": 77,
+                "token": "video-token",
+                "thumbnail": {"url": "https://example.com/preview.jpg"},
+            }
+        ],
+    )
+
+    await forward_max_message(
+        msg,
+        client=client,
+        sender=sender,
+        resolver=resolver,
+    )
+
+    client.resolve_video_attachment.assert_awaited_once_with(
+        video_id=77,
+        chat_id=42,
+        message_id="max-video-unsupported",
+        token="video-token",
+        preview_url="https://example.com/preview.jpg",
+    )
+    sender.send_video.assert_awaited_once()
+    assert sender.send_video.await_args.args[0] == b"video-bytes"
     sender.send_photo.assert_not_awaited()
     assert sender.send.await_count == 0
 

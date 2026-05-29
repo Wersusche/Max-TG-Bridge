@@ -166,7 +166,7 @@ class TelegramSender:
         raise_bad_request: bool = False,
     ):
         caption = self._truncate_caption(caption)
-        return await self._retry(
+        result = await self._retry_media_fallback(
             lambda: self._bot.send_video(
                 chat_id=self._chat_id,
                 video=InputFile(io.BytesIO(data), filename=filename),
@@ -179,6 +179,22 @@ class TelegramSender:
             ),
             raise_bad_request=raise_bad_request,
         )
+        if result is None:
+            log.info("send_video failed, falling back to send_document")
+            return await self._retry_media_fallback(
+                lambda: self._bot.send_document(
+                    chat_id=self._chat_id,
+                    document=InputFile(io.BytesIO(data), filename=filename),
+                    caption=caption or None,
+                    parse_mode=ParseMode.HTML,
+                    reply_markup=reply_markup,
+                    message_thread_id=message_thread_id,
+                    reply_to_message_id=reply_to_message_id,
+                    allow_sending_without_reply=True if reply_to_message_id is not None else None,
+                ),
+                raise_bad_request=raise_bad_request,
+            )
+        return result
 
     async def send_voice(
         self,

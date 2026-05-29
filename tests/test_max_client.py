@@ -114,6 +114,9 @@ class TestOpCode:
     def test_file_download_url(self):
         assert OpCode.FILE_DOWNLOAD_URL == 88
 
+    def test_audio_download_url(self):
+        assert OpCode.AUDIO_DOWNLOAD_URL == 301
+
     def test_dispatch(self):
         assert OpCode.DISPATCH == 128
 
@@ -593,7 +596,7 @@ class TestSendHelpers:
         assert payload == "https://example.com/video-1080.mp4"
         client.cmd.assert_awaited_once_with(
             OpCode.VIDEO_DOWNLOAD_URL,
-            {"videoId": 77, "chatId": 42, "messageId": "max-video-1"},
+            {"videoId": 77, "token": "video-token", "chatId": 42, "messageId": "max-video-1"},
         )
 
     @pytest.mark.asyncio
@@ -606,14 +609,9 @@ class TestSendHelpers:
         assert payload is None
 
     @pytest.mark.asyncio
-    async def test_fetch_video_download_url_retries_when_first_attempt_has_non_mp4_url(self):
+    async def test_fetch_video_download_url_returns_none_when_payload_has_no_video_candidate(self):
         client = MaxClient(token="auth-token", device_id="dev")
-        client.cmd = AsyncMock(
-            side_effect=[
-                {"url": "https://maxvd692.okcdn.ru/?expires=1&type=0&sig=bad"},
-                {"MP4_720": "https://example.com/video-720.mp4"},
-            ]
-        )
+        client.cmd = AsyncMock(return_value={"url": "https://example.com/preview.jpg"})
 
         payload = await client.fetch_video_download_url(
             video_id=77,
@@ -622,16 +620,66 @@ class TestSendHelpers:
             token="attach-token",
         )
 
-        assert payload == "https://example.com/video-720.mp4"
-        assert client.cmd.await_args_list[0].args == (
+        assert payload is None
+        client.cmd.assert_awaited_once_with(
             OpCode.VIDEO_DOWNLOAD_URL,
-            {"videoId": 77, "chatId": 42, "messageId": "max-video-2"},
+            {"videoId": 77, "token": "attach-token", "chatId": 42, "messageId": "max-video-2"},
         )
-        assert client.cmd.await_args_list[1].args == (
-            OpCode.VIDEO_DOWNLOAD_URL,
-            {"videoId": 77, "chatId": 42, "messageId": "max-video-2", "token": "attach-token"},
+
+    @pytest.mark.asyncio
+    async def test_fetch_audio_download_urls_uses_websocket_opcode_and_prefers_opus(self):
+        client = MaxClient(token="tok", device_id="dev")
+        client.cmd = AsyncMock(
+            return_value={
+                "mp3": "https://a.example/audio.mp3",
+                "m4a": "https://a.example/audio.m4a",
+                "opus": "https://a.example/audio.ogg",
+            }
         )
-        assert client.cmd.await_count == 2
+
+        payload = await client.fetch_audio_download_urls(
+            audio_id="77",
+            chat_id="42",
+            message_id="max-audio-1",
+            token="audio-token",
+        )
+
+        assert payload == [
+            "https://a.example/audio.ogg",
+            "https://a.example/audio.m4a",
+            "https://a.example/audio.mp3",
+        ]
+        client.cmd.assert_awaited_once_with(
+            OpCode.AUDIO_DOWNLOAD_URL,
+            {"audioId": 77, "chatId": 42, "messageId": "max-audio-1", "token": "audio-token"},
+        )
+
+    @pytest.mark.asyncio
+    async def test_download_audio_attachment_tries_sources_until_payload(self):
+        client = MaxClient(token="tok", device_id="dev")
+        client.cmd = AsyncMock(
+            return_value={
+                "opus": "https://a.example/bad.ogg",
+                "m4a": "https://a.example/good.m4a",
+            }
+        )
+        client.download_file_result = AsyncMock(
+            side_effect=[
+                DownloadResult(status=400, used_authorization=False),
+                DownloadResult(data=b"audio-bytes", status=206, used_authorization=False, content_type="audio/mp4"),
+            ]
+        )
+
+        payload = await client.download_audio_attachment(
+            audio_id=77,
+            chat_id=42,
+            message_id="max-audio-2",
+            token="audio-token",
+        )
+
+        assert payload == b"audio-bytes"
+        assert client.download_file_result.await_args_list[0].args == ("https://a.example/bad.ogg",)
+        assert client.download_file_result.await_args_list[1].args == ("https://a.example/good.m4a",)
 
     @pytest.mark.asyncio
     async def test_resolve_video_attachment_uses_documented_http_before_websocket(self):
@@ -697,7 +745,9 @@ class TestSendHelpers:
         assert outcome.video_bytes == b"\x00\x00\x00\x18ftypisomvideo"
         assert outcome.source == "websocket_mp4"
         assert outcome.failure_reason is None
-        assert outcome.attempted_payloads == [{"videoId": 77, "chatId": 42, "messageId": "max-video-ws"}]
+        assert outcome.attempted_payloads == [
+            {"videoId": 77, "token": "attach-token", "chatId": 42, "messageId": "max-video-ws"}
+        ]
         assert outcome.attempted_urls == ["https://example.com/ws-video.mp4"]
 
     @pytest.mark.asyncio
@@ -732,31 +782,20 @@ class TestSendHelpers:
             return_value=VideoInfoLookupResult(failure_reason="http_video_info_unauthorized", status=401)
         )
         client.cmd = AsyncMock(
-            side_effect=[
-                {
-                    "EXTERNAL": "https://m.ok.ru/video/14350987583374",
-                    "cache": True,
-                    "MP4_360": (
-                        "https://maxvd367.okcdn.ru/?expires=1&type=1&sig=bad-a"
-                        "&id=14266960579214&scl=1"
-                    ),
-                },
-                {
-                    "EXTERNAL": "https://m.ok.ru/video/14350987583374",
-                    "cache": True,
-                    "MP4_360": (
-                        "https://maxvd367.okcdn.ru/?expires=1&type=1&sig=bad-b"
-                        "&id=14266960579214&scl=1"
-                    ),
-                },
-            ]
+            return_value={
+                "EXTERNAL": "https://m.ok.ru/video/14350987583374",
+                "cache": True,
+                "MP4_360": (
+                    "https://maxvd367.okcdn.ru/?expires=1&type=1&sig=bad-a"
+                    "&id=14266960579214&scl=1"
+                ),
+            }
         )
         client._resolve_okru_metadata_video_url = AsyncMock(return_value="https://cdn.example/okru-720.mp4")
         client.download_file_result = AsyncMock(
             side_effect=[
                 DownloadResult(status=400, used_authorization=False),
                 DownloadResult(data=b"<html>guest</html>", status=200, used_authorization=False, content_type="text/html;charset=UTF-8"),
-                DownloadResult(status=400, used_authorization=False),
                 DownloadResult(
                     data=b"\x00\x00\x00\x18ftypisomvideo",
                     status=200,
@@ -816,14 +855,10 @@ class TestSendHelpers:
         client = MaxClient(token="tok", device_id="dev")
         client._fetch_video_info_lookup = AsyncMock(return_value=VideoInfoLookupResult(failure_reason="http_video_info_error"))
         client.cmd = AsyncMock(
-            side_effect=[
-                {"MP4_240": "https://maxvd692.okcdn.ru/?expires=1&type=0&sig=bad-a", "cache": True},
-                {"MP4_240": "https://maxvd692.okcdn.ru/?expires=1&type=0&sig=bad-b", "cache": True},
-            ]
+            return_value={"MP4_240": "https://maxvd692.okcdn.ru/?expires=1&type=0&sig=bad-a", "cache": True}
         )
         client.download_file_result = AsyncMock(
             side_effect=[
-                DownloadResult(status=400, used_authorization=False),
                 DownloadResult(status=400, used_authorization=False),
                 DownloadResult(data=b"preview-bytes", status=200, used_authorization=False, content_type="image/jpeg"),
             ]
@@ -842,12 +877,10 @@ class TestSendHelpers:
         assert outcome.source == "preview_only"
         assert outcome.preview_bytes == b"preview-bytes"
         assert outcome.attempted_payloads == [
-            {"videoId": 77, "chatId": 42, "messageId": "max-video-4"},
-            {"videoId": 77, "chatId": 42, "messageId": "max-video-4", "token": "attach-token"},
+            {"videoId": 77, "token": "attach-token", "chatId": 42, "messageId": "max-video-4"},
         ]
         assert outcome.attempted_urls == [
             "https://maxvd692.okcdn.ru/?expires=1&type=0&sig=bad-a",
-            "https://maxvd692.okcdn.ru/?expires=1&type=0&sig=bad-b",
         ]
 
     @pytest.mark.asyncio
@@ -910,32 +943,21 @@ class TestSendHelpers:
         assert outcome.source == "preview_only"
         assert outcome.preview_bytes == b"preview-bytes"
         assert outcome.attempted_payloads == [
-            {"videoId": 77, "chatId": 42, "messageId": "max-video-error"},
-            {"videoId": 77, "chatId": 42, "messageId": "max-video-error", "token": "attach-token"},
+            {"videoId": 77, "token": "attach-token", "chatId": 42, "messageId": "max-video-error"},
         ]
         assert outcome.attempted_urls == []
 
     @pytest.mark.asyncio
-    async def test_download_video_attachment_retries_websocket_with_attach_token_after_bad_candidates(self):
+    async def test_download_video_attachment_uses_browser_token_payload(self):
         client = MaxClient(token="auth-token", device_id="dev")
         client._fetch_video_info_lookup = AsyncMock(return_value=VideoInfoLookupResult(failure_reason="http_video_info_error"))
         client.cmd = AsyncMock(
-            side_effect=[
-                {
-                    "MP4_240": "https://example.com/bad.mp4",
-                    "EXTERNAL": "https://m.ok.ru/video/123",
-                },
-                {
-                    "MP4_720": "https://example.com/good.mp4",
-                },
-            ]
+            return_value={
+                "MP4_720": "https://example.com/good.mp4",
+            }
         )
         client.download_file_result = AsyncMock(
-            side_effect=[
-                DownloadResult(status=400, used_authorization=False),
-                DownloadResult(data=b"<html>page</html>", status=200, used_authorization=False, content_type="text/html;charset=UTF-8"),
-                DownloadResult(data=b"\x00\x00\x00\x18ftypisomvideo", status=200, used_authorization=False, content_type="video/mp4"),
-            ]
+            return_value=DownloadResult(data=b"\x00\x00\x00\x18ftypisomvideo", status=200, used_authorization=False, content_type="video/mp4")
         )
         client._resolve_okru_external_video_url = AsyncMock(return_value=None)
 
@@ -947,15 +969,10 @@ class TestSendHelpers:
         )
 
         assert payload == b"\x00\x00\x00\x18ftypisomvideo"
-        assert client.cmd.await_args_list[0].args == (
+        assert client.cmd.await_args.args == (
             OpCode.VIDEO_DOWNLOAD_URL,
-            {"videoId": 77, "chatId": 42, "messageId": "max-video-token"},
+            {"videoId": 77, "token": "attach-token", "chatId": 42, "messageId": "max-video-token"},
         )
-        assert client.cmd.await_args_list[1].args == (
-            OpCode.VIDEO_DOWNLOAD_URL,
-            {"videoId": 77, "chatId": 42, "messageId": "max-video-token", "token": "attach-token"},
-        )
-        assert client.cmd.await_count == 2
         assert client.download_file_result.await_args_list[-1].args == ("https://example.com/good.mp4",)
 
     def test_build_video_download_request_payloads_uses_only_safe_websocket_variants(self):
@@ -969,8 +986,7 @@ class TestSendHelpers:
         )
 
         assert payloads == [
-            {"videoId": 77, "chatId": 42, "messageId": "max-video-safe"},
-            {"videoId": 77, "chatId": 42, "messageId": "max-video-safe", "token": "attach-token"},
+            {"videoId": 77, "token": "attach-token", "chatId": 42, "messageId": "max-video-safe"},
         ]
 
     @pytest.mark.asyncio
@@ -1255,41 +1271,28 @@ class TestSendHelpers:
         assert kwargs["headers"]["Origin"] == _HTTP_HEADERS["Origin"]
 
     @pytest.mark.asyncio
-    async def test_download_file_result_retries_signed_max_media_without_authorization(self):
+    async def test_download_file_result_uses_browser_headers_for_signed_max_media(self):
         client = MaxClient(token="tok", device_id="dev")
-        session = _FakeSession(
-            [
-                _FakeResponse(status=400, text="bad signed request"),
-                _FakeResponse(status=200, body=b"voice-bytes"),
-            ]
-        )
+        session = _FakeSession(_FakeResponse(status=206, body=b"voice-bytes", headers={"Content-Type": "audio/ogg"}))
 
         with patch("app.max_client.aiohttp.ClientSession", return_value=session):
             result = await client.download_file_result("https://maxvd526.okcdn.ru/voice.ogg?expires=1&sig=abc")
 
         assert result.data == b"voice-bytes"
-        assert result.status == 200
+        assert result.status == 206
         assert result.used_authorization is False
-        assert len(session.calls) == 2
-        _, first_kwargs = session.calls[0]
-        _, second_kwargs = session.calls[1]
-        assert first_kwargs["headers"]["Authorization"] == "tok"
-        assert "Authorization" not in second_kwargs["headers"]
-        assert "Origin" not in first_kwargs["headers"]
-        assert "Referer" not in first_kwargs["headers"]
-        assert "Origin" not in second_kwargs["headers"]
-        assert "Referer" not in second_kwargs["headers"]
+        assert len(session.calls) == 1
+        _, kwargs = session.calls[0]
+        assert "Authorization" not in kwargs["headers"]
+        assert "Origin" not in kwargs["headers"]
+        assert kwargs["headers"]["Referer"] == "https://web.max.ru/"
+        assert kwargs["headers"]["Range"] == "bytes=0-"
+        assert kwargs["headers"]["Accept-Encoding"] == "identity"
 
     @pytest.mark.asyncio
-    async def test_download_file_result_retries_signed_max_media_with_range(self):
+    async def test_download_file_result_uses_range_on_first_signed_video_request(self):
         client = MaxClient(token="tok", device_id="dev")
-        session = _FakeSession(
-            [
-                _FakeResponse(status=400, text="bad signed request"),
-                _FakeResponse(status=400, text="still bad"),
-                _FakeResponse(status=206, body=b"\x00\x00\x00\x18ftypisomvideo", headers={"Content-Type": "video/mp4"}),
-            ]
-        )
+        session = _FakeSession(_FakeResponse(status=206, body=b"\x00\x00\x00\x18ftypisomvideo", headers={"Content-Type": "video/mp4"}))
 
         with patch("app.max_client.aiohttp.ClientSession", return_value=session):
             result = await client.download_file_result("https://maxvd526.okcdn.ru/video.mp4?expires=1&sig=abc")
@@ -1297,25 +1300,16 @@ class TestSendHelpers:
         assert result.data == b"\x00\x00\x00\x18ftypisomvideo"
         assert result.status == 206
         assert result.used_authorization is False
-        assert len(session.calls) == 3
-        _, first_kwargs = session.calls[0]
-        _, second_kwargs = session.calls[1]
-        _, third_kwargs = session.calls[2]
-        assert first_kwargs["headers"]["Authorization"] == "tok"
-        assert "Authorization" not in second_kwargs["headers"]
-        assert "Authorization" not in third_kwargs["headers"]
-        assert third_kwargs["headers"]["Range"] == "bytes=0-"
+        assert len(session.calls) == 1
+        _, kwargs = session.calls[0]
+        assert "Authorization" not in kwargs["headers"]
+        assert kwargs["headers"]["Range"] == "bytes=0-"
+        assert kwargs["headers"]["Sec-Fetch-Dest"] == "video"
 
     @pytest.mark.asyncio
-    async def test_download_file_result_retries_signature_token_media_with_range(self):
+    async def test_download_file_result_uses_browser_headers_for_signature_token_audio(self):
         client = MaxClient(token="tok", device_id="dev")
-        session = _FakeSession(
-            [
-                _FakeResponse(status=400, text="bad signed request"),
-                _FakeResponse(status=400, text="still bad"),
-                _FakeResponse(status=206, body=b"OggSvoice", headers={"Content-Type": "audio/ogg"}),
-            ]
-        )
+        session = _FakeSession(_FakeResponse(status=206, body=b"OggSvoice", headers={"Content-Type": "audio/ogg"}))
 
         url = "https://a.oneme.ru/audio?cid=abc&userId=user&expires=1&clientType=38&signatureToken=sig-token"
         with patch("app.max_client.aiohttp.ClientSession", return_value=session):
@@ -1324,16 +1318,12 @@ class TestSendHelpers:
         assert result.data == b"OggSvoice"
         assert result.status == 206
         assert result.used_authorization is False
-        assert len(session.calls) == 3
-        _, first_kwargs = session.calls[0]
-        _, second_kwargs = session.calls[1]
-        _, third_kwargs = session.calls[2]
-        assert first_kwargs["headers"]["Authorization"] == "tok"
-        assert "Origin" not in first_kwargs["headers"]
-        assert "Referer" not in first_kwargs["headers"]
-        assert "Authorization" not in second_kwargs["headers"]
-        assert "Authorization" not in third_kwargs["headers"]
-        assert third_kwargs["headers"]["Range"] == "bytes=0-"
+        assert len(session.calls) == 1
+        _, kwargs = session.calls[0]
+        assert "Authorization" not in kwargs["headers"]
+        assert "Origin" not in kwargs["headers"]
+        assert kwargs["headers"]["Referer"] == "https://web.max.ru/"
+        assert kwargs["headers"]["Range"] == "bytes=0-"
 
     @pytest.mark.asyncio
     async def test_download_file_skips_authorization_for_external_urls(self):

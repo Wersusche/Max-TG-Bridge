@@ -61,9 +61,14 @@ _HTTP_HEADERS = {
 }
 _SIGNED_MEDIA_HEADERS = {
     "User-Agent": _USER_AGENT,
-    "Accept": "*/*",
+    "Accept": "video/webm,video/ogg,video/*;q=0.9,application/ogg;q=0.7,audio/*;q=0.6,*/*;q=0.5",
     "Accept-Language": _BROWSER_HEADERS["Accept-Language"],
-    "Accept-Encoding": _BROWSER_HEADERS["Accept-Encoding"],
+    "Accept-Encoding": "identity",
+    "Referer": "https://web.max.ru/",
+    "Range": "bytes=0-",
+    "Sec-Fetch-Dest": "video",
+    "Sec-Fetch-Mode": "no-cors",
+    "Sec-Fetch-Site": "cross-site",
 }
 _OKRU_PAGE_HEADERS = {
     "User-Agent": _USER_AGENT,
@@ -99,6 +104,11 @@ _VIDEO_FAILURE_REASON_PRIORITY = (
 _DIRECT_VIDEO_EXTENSIONS = (".mp4", ".mov", ".mkv", ".webm", ".matroska")
 _VIDEO_MANIFEST_EXTENSIONS = (".m3u8", ".mpd")
 _HTML_PAGE_EXTENSIONS = (".htm", ".html", ".shtml", ".xhtml", ".php", ".asp", ".aspx", ".jsp")
+_AUDIO_SOURCE_PRIORITY = {
+    "opus": 0,
+    "m4a": 1,
+    "mp3": 2,
+}
 
 
 class OpCode(IntEnum):
@@ -119,6 +129,7 @@ class OpCode(IntEnum):
     VIDEO_DOWNLOAD_URL = 83
     FILE_DOWNLOAD_URL = 88
     DISPATCH = 128
+    AUDIO_DOWNLOAD_URL = 301
 
 
 @dataclass
@@ -633,7 +644,7 @@ class MaxClient:
     def _download_headers(self, url: str, *, use_authorization: bool | None = None) -> tuple[dict[str, str], bool]:
         headers = self._page_headers_for_url(url)
         if use_authorization is None:
-            use_authorization = self._is_max_media_url(url)
+            use_authorization = self._is_max_media_url(url) and not self._is_signed_max_media_url(url)
         if use_authorization:
             headers["Authorization"] = self.token
         return headers, use_authorization
@@ -976,6 +987,110 @@ class MaxClient:
         )
         return urls[0] if urls else None
 
+    async def fetch_audio_download_urls(
+        self,
+        *,
+        audio_id: Any,
+        chat_id: Any,
+        message_id: str,
+        token: str | None = None,
+    ) -> list[str]:
+        """Resolve downloadable audio URLs via the MAX WebSocket protocol."""
+        if audio_id in (None, "") or chat_id in (None, "") or not message_id:
+            return []
+
+        try:
+            normalized_audio_id = int(audio_id)
+            normalized_chat_id = int(chat_id)
+        except (TypeError, ValueError):
+            log.warning(
+                "Fetch audio download URL skipped due to invalid identifiers: audio_id=%r chat_id=%r message_id=%r",
+                audio_id,
+                chat_id,
+                message_id,
+            )
+            return []
+
+        request_payload = {
+            "audioId": normalized_audio_id,
+            "chatId": normalized_chat_id,
+            "messageId": str(message_id),
+            "token": str(token or ""),
+        }
+        try:
+            response_payload = await self.cmd(OpCode.AUDIO_DOWNLOAD_URL, request_payload)
+        except Exception:
+            log.warning(
+                "Fetch audio download URL failed audio_id=%s chat_id=%s message_id=%s",
+                normalized_audio_id,
+                normalized_chat_id,
+                message_id,
+                exc_info=True,
+            )
+            return []
+
+        if self.debug and isinstance(response_payload, dict):
+            self._dump_json(f"audio_download_{normalized_audio_id}.json", response_payload)
+
+        cmd_error = self._extract_cmd_error(response_payload)
+        if cmd_error is not None:
+            log.warning(
+                "Fetch audio download URL failed audio_id=%s chat_id=%s message_id=%s: %s",
+                normalized_audio_id,
+                normalized_chat_id,
+                message_id,
+                cmd_error,
+            )
+            return []
+
+        urls, dropped_paths = self._extract_audio_url_candidates(response_payload)
+        if urls:
+            log.info(
+                "Resolved %d audio download URL(s) via websocket audio_id=%s keys=%s dropped_non_url=%s",
+                len(urls),
+                normalized_audio_id,
+                list(response_payload.keys()) if isinstance(response_payload, dict) else type(response_payload).__name__,
+                dropped_paths,
+            )
+            return urls
+
+        payload_preview = list(response_payload.keys()) if isinstance(response_payload, dict) else type(response_payload).__name__
+        log.warning(
+            "Fetch audio download URL returned no playable URL for audio_id=%s chat_id=%s message_id=%s payload=%s dropped_non_url=%s",
+            normalized_audio_id,
+            normalized_chat_id,
+            message_id,
+            payload_preview,
+            dropped_paths,
+        )
+        return []
+
+    async def download_audio_attachment(
+        self,
+        *,
+        audio_id: Any,
+        chat_id: Any,
+        message_id: str,
+        token: str | None = None,
+    ) -> bytes | None:
+        urls = await self.fetch_audio_download_urls(
+            audio_id=audio_id,
+            chat_id=chat_id,
+            message_id=message_id,
+            token=token,
+        )
+        for url in urls:
+            result = await self.download_file_result(url)
+            if result.data is not None:
+                log.info(
+                    "Downloaded audio source audio_id=%s content_type=%s bytes=%d",
+                    audio_id,
+                    result.content_type,
+                    len(result.data),
+                )
+                return result.data
+        return None
+
     async def download_video_attachment(
         self,
         *,
@@ -1257,32 +1372,14 @@ class MaxClient:
         message_id: str,
         token: str | None = None,
     ) -> list[dict[str, Any]]:
-        request_payloads: list[dict[str, Any]] = [
+        return [
             {
                 "videoId": video_id,
+                "token": str(token or ""),
                 "chatId": chat_id,
                 "messageId": message_id,
             }
         ]
-        if isinstance(token, str) and token:
-            request_payloads.append(
-                {
-                    "videoId": video_id,
-                    "chatId": chat_id,
-                    "messageId": message_id,
-                    "token": token,
-                }
-            )
-
-        unique_payloads: list[dict[str, Any]] = []
-        seen_payloads: set[tuple[tuple[str, Any], ...]] = set()
-        for request_payload in request_payloads:
-            payload_key = tuple(sorted(request_payload.items()))
-            if payload_key in seen_payloads:
-                continue
-            seen_payloads.add(payload_key)
-            unique_payloads.append(request_payload)
-        return unique_payloads
 
     async def _finalize_video_download_outcome(
         self,
@@ -1689,6 +1786,71 @@ class MaxClient:
     def _extract_documented_video_http_urls(payload: Any) -> list[str]:
         urls, _ = MaxClient._extract_documented_video_url_candidates(payload)
         return urls
+
+    @staticmethod
+    def _normalize_http_candidate_url(url: Any) -> str | None:
+        if not isinstance(url, str):
+            return None
+
+        normalized = html.unescape(url).strip().replace("\\/", "/")
+        if normalized.startswith("//"):
+            normalized = f"https:{normalized}"
+
+        parsed = urlparse(normalized)
+        if parsed.scheme not in {"http", "https"} or not parsed.netloc:
+            return None
+        return normalized
+
+    @staticmethod
+    def _extract_audio_url_candidates(payload: Any) -> tuple[list[str], list[str]]:
+        candidates: list[tuple[int, int, str]] = []
+        dropped_paths: list[str] = []
+        seen: set[str] = set()
+
+        def _register_candidate(path: str, url: Any, index: int) -> None:
+            normalized_url = MaxClient._normalize_http_candidate_url(url)
+            if not normalized_url:
+                if path and path not in dropped_paths:
+                    dropped_paths.append(path)
+                return
+
+            key = path.rsplit(".", 1)[-1].lower()
+            priority = _AUDIO_SOURCE_PRIORITY.get(key)
+            if priority is None:
+                if path and path not in dropped_paths:
+                    dropped_paths.append(path)
+                return
+            if normalized_url in seen:
+                return
+
+            seen.add(normalized_url)
+            candidates.append((priority, index, normalized_url))
+
+        def _collect(value: Any, *, path: str = "") -> None:
+            if isinstance(value, str):
+                _register_candidate(path, value, len(candidates))
+                return
+
+            if isinstance(value, dict):
+                for key in ("opus", "m4a", "mp3"):
+                    if key in value:
+                        next_path = f"{path}.{key}" if path else key
+                        _collect(value[key], path=next_path)
+                for key, nested in value.items():
+                    if key in _AUDIO_SOURCE_PRIORITY:
+                        continue
+                    next_path = f"{path}.{key}" if path else str(key)
+                    _collect(nested, path=next_path)
+                return
+
+            if isinstance(value, list):
+                for index, item in enumerate(value):
+                    next_path = f"{path}[{index}]" if path else f"[{index}]"
+                    _collect(item, path=next_path)
+
+        _collect(payload)
+        candidates.sort()
+        return [url for _, _, url in candidates], dropped_paths
 
     @staticmethod
     def _extract_okru_video_id_candidates(payload: Any) -> list[str]:
