@@ -533,10 +533,38 @@ async def _send_video_attach(
         or _first_http_url(attach.get("previewData"))
     )
     direct_url = _first_video_url(attach)
+    url_candidate = direct_url
     data: bytes | None = None
     preview_bytes: bytes | None = None
 
-    if direct_url:
+    if (
+        url_candidate is None
+        and not isinstance(sender, RelayOperationBuilder)
+        and video_id not in (None, "")
+        and chat_id not in (None, "")
+        and message_id
+    ):
+        url_candidate = await _hydrate_video_attach_url(
+            attach,
+            client,
+            chat_id=chat_id,
+            message_id=message_id,
+        )
+
+    if url_candidate and not isinstance(sender, RelayOperationBuilder):
+        result = await sender.send_video(
+            url_candidate,
+            caption=header_text,
+            filename=_video_filename(attach, video_id),
+            message_thread_id=message_thread_id,
+            reply_to_message_id=reply_to_message_id,
+            raise_bad_request=raise_bad_request,
+        )
+        if result is not None:
+            return result
+        log.info("Telegram did not accept video URL, falling back to byte upload")
+        data = await client.download_file(url_candidate)
+    elif direct_url:
         data = await client.download_file(direct_url)
 
     resolve_video_attachment = getattr(client, "resolve_video_attachment", None)

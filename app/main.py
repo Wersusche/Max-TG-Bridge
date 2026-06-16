@@ -111,6 +111,15 @@ async def _send_relay_command_to_max(max_client, command, max_chat_id):
             filename=command.filename or "file",
             reply_to_max_message_id=command.reply_to_max_message_id,
         )
+    if command.kind == "video":
+        return await max_client.send_video(
+            max_chat_id,
+            command.attachment or b"",
+            caption=command.text,
+            elements=command.elements,
+            filename=command.filename or "video.mp4",
+            reply_to_max_message_id=command.reply_to_max_message_id,
+        )
     return await max_client.send_message(
         max_chat_id,
         command.text,

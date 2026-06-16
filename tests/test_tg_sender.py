@@ -74,6 +74,32 @@ async def test_send_video_passes_message_thread_id():
     await sender.send_video(b"data", message_thread_id=99)
 
     assert sender._bot.send_video.await_args.kwargs["message_thread_id"] == 99
+    assert sender._bot.send_video.await_args.kwargs["supports_streaming"] is True
+
+
+@pytest.mark.asyncio
+async def test_send_video_accepts_url_directly():
+    sender = _make_sender()
+    sender._bot.send_video = AsyncMock(return_value="ok")
+
+    result = await sender.send_video("https://cdn.example/clip.mp4", message_thread_id=99)
+
+    assert result == "ok"
+    assert sender._bot.send_video.await_args.kwargs["video"] == "https://cdn.example/clip.mp4"
+    assert sender._bot.send_video.await_args.kwargs["supports_streaming"] is True
+
+
+@pytest.mark.asyncio
+async def test_send_video_url_does_not_fall_back_to_document():
+    sender = _make_sender()
+    sender._bot.send_video = AsyncMock(side_effect=BadRequest("wrong file identifier"))
+    sender._bot.send_document = AsyncMock(return_value="ok")
+
+    result = await sender.send_video("https://cdn.example/clip.mp4", message_thread_id=99)
+
+    assert result is None
+    sender._bot.send_video.assert_awaited_once()
+    sender._bot.send_document.assert_not_awaited()
 
 
 @pytest.mark.asyncio

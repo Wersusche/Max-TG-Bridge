@@ -24,6 +24,8 @@ def _make_replied_message(
     attachment=None,
     photo=None,
     document=None,
+    video=None,
+    video_note=None,
     thread_id: int | None = None,
     forum_topic_created=None,
 ):
@@ -35,7 +37,8 @@ def _make_replied_message(
     replied.effective_attachment = attachment
     replied.photo = list(photo or [])
     replied.document = document
-    replied.video = None
+    replied.video = video
+    replied.video_note = video_note
     replied.voice = None
     replied.sticker = None
     replied.forum_topic_created = forum_topic_created
@@ -51,6 +54,8 @@ def _make_topic_update(
     attachment=None,
     photo=None,
     document=None,
+    video=None,
+    video_note=None,
     message_id: int = 9001,
     reply_to_message=None,
 ):
@@ -68,6 +73,8 @@ def _make_topic_update(
     update.message.effective_attachment = attachment
     update.message.photo = list(photo or [])
     update.message.document = document
+    update.message.video = video
+    update.message.video_note = video_note
     update.message.chat = MagicMock()
     update.message.chat.type = telegram.constants.ChatType.SUPERGROUP
     update.message.from_user = MagicMock()
@@ -300,6 +307,65 @@ class TestOnTopicMessage:
         await _on_topic_message(update, ctx)
 
         assert max_client.send_photo.await_args.kwargs["reply_to_max_message_id"] == "max-1"
+        topic_store.close()
+        message_store.close()
+
+    @pytest.mark.asyncio
+    async def test_video_without_caption_is_sent_to_max(self, tmp_path):
+        ctx, topic_store, message_store, max_client = self._make_context(tmp_path)
+        max_client.send_video = AsyncMock(return_value={"ok": True})
+        tg_file = MagicMock()
+        tg_file.file_path = "videos/clip.mp4"
+        tg_file.download_as_bytearray = AsyncMock(return_value=bytearray(b"video-bytes"))
+        video = MagicMock()
+        video.file_name = "clip.mp4"
+        video.get_file = AsyncMock(return_value=tg_file)
+        update = _make_topic_update(
+            text=None,
+            caption=None,
+            attachment=object(),
+            video=video,
+            user_name="Carol",
+        )
+
+        await _on_topic_message(update, ctx)
+
+        max_client.send_message.assert_not_called()
+        max_client.send_video.assert_awaited_once()
+        call_args = max_client.send_video.await_args
+        assert call_args.args[0] == 42
+        assert call_args.args[1] == b"video-bytes"
+        assert "Carol" in call_args.kwargs["caption"]
+        assert call_args.kwargs["filename"] == "clip.mp4"
+        assert call_args.kwargs["reply_to_max_message_id"] is None
+        update.message.reply_text.assert_not_called()
+        topic_store.close()
+        message_store.close()
+
+    @pytest.mark.asyncio
+    async def test_video_note_is_sent_to_max_as_video(self, tmp_path):
+        ctx, topic_store, message_store, max_client = self._make_context(tmp_path)
+        max_client.send_video = AsyncMock(return_value={"ok": True})
+        tg_file = MagicMock()
+        tg_file.file_path = "video_notes/file_1.mp4"
+        tg_file.download_as_bytearray = AsyncMock(return_value=bytearray(b"note-bytes"))
+        video_note = MagicMock()
+        video_note.file_name = None
+        video_note.get_file = AsyncMock(return_value=tg_file)
+        update = _make_topic_update(
+            text=None,
+            caption=None,
+            attachment=object(),
+            video_note=video_note,
+            user_name="Carol",
+        )
+
+        await _on_topic_message(update, ctx)
+
+        max_client.send_video.assert_awaited_once()
+        call_args = max_client.send_video.await_args
+        assert call_args.args[1] == b"note-bytes"
+        assert call_args.kwargs["filename"] == "file_1.mp4"
         topic_store.close()
         message_store.close()
 
@@ -587,6 +653,49 @@ class TestRelayQueueMode:
         assert queued.filename == "photo.jpg"
         assert "Bob" in queued.text
         assert queued.tg_message_id == 9002
+        topic_store.close()
+        command_store.close()
+        message_store.close()
+
+    @pytest.mark.asyncio
+    async def test_topic_video_enqueues_video_command_when_command_store_present(self, tmp_path):
+        topic_store = TopicStore(str(tmp_path / "topics.sqlite3"))
+        command_store = CommandStore(str(tmp_path / "commands.sqlite3"))
+        message_store = MessageStore(str(tmp_path / "messages.sqlite3"))
+        topic_store.upsert_mapping(-100, 42, 10, "Alice")
+        ctx = _make_context(
+            bot_data={
+                "allowed_chat_id": -100,
+                "topic_store": topic_store,
+                "message_store": message_store,
+                "command_store": command_store,
+            }
+        )
+        tg_file = MagicMock()
+        tg_file.file_path = "videos/clip.mp4"
+        tg_file.download_as_bytearray = AsyncMock(return_value=bytearray(b"video-bytes"))
+        video = MagicMock()
+        video.file_name = "clip.mp4"
+        video.get_file = AsyncMock(return_value=tg_file)
+        update = _make_topic_update(
+            text=None,
+            caption=None,
+            attachment=object(),
+            video=video,
+            user_name="Bob",
+            message_id=9004,
+        )
+
+        await _on_topic_message(update, ctx)
+
+        queued = command_store.lease_next()
+        assert queued is not None
+        assert queued.max_chat_id == "42"
+        assert queued.kind == "video"
+        assert queued.attachment == b"video-bytes"
+        assert queued.filename == "clip.mp4"
+        assert "Bob" in queued.text
+        assert queued.tg_message_id == 9004
         topic_store.close()
         command_store.close()
         message_store.close()
