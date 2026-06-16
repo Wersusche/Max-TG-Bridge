@@ -157,7 +157,7 @@ class TelegramSender:
 
     async def send_video(
         self,
-        data: bytes,
+        data: bytes | str,
         caption: str = "",
         filename: str = "video.mp4",
         reply_markup=None,
@@ -166,19 +166,23 @@ class TelegramSender:
         raise_bad_request: bool = False,
     ):
         caption = self._truncate_caption(caption)
+        video_payload = data if isinstance(data, str) else InputFile(io.BytesIO(data), filename=filename)
         result = await self._retry_media_fallback(
             lambda: self._bot.send_video(
                 chat_id=self._chat_id,
-                video=InputFile(io.BytesIO(data), filename=filename),
+                video=video_payload,
                 caption=caption or None,
                 parse_mode=ParseMode.HTML,
                 reply_markup=reply_markup,
                 message_thread_id=message_thread_id,
                 reply_to_message_id=reply_to_message_id,
                 allow_sending_without_reply=True if reply_to_message_id is not None else None,
+                supports_streaming=True,
             ),
             raise_bad_request=raise_bad_request,
         )
+        if isinstance(data, str):
+            return result
         if result is None:
             log.info("send_video failed, falling back to send_document")
             return await self._retry_media_fallback(

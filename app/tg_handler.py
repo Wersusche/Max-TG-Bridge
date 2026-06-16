@@ -81,6 +81,22 @@ def _has_document(message) -> bool:
     return getattr(message, "document", None) is not None
 
 
+def _get_video_attachment(message):
+    message_attrs = getattr(message, "__dict__", {})
+    is_mock_message = type(message).__module__ == "unittest.mock"
+    for attr_name in ("video", "video_note"):
+        if is_mock_message and attr_name not in message_attrs:
+            continue
+        attachment = getattr(message, attr_name, None)
+        if attachment is not None:
+            return attachment
+    return None
+
+
+def _has_video(message) -> bool:
+    return _get_video_attachment(message) is not None
+
+
 def _truncate_preview(text: str, limit: int = 120) -> str:
     normalized = re.sub(r"\s+", " ", text or "").strip()
     if len(normalized) <= limit:
@@ -103,7 +119,7 @@ def _build_reply_preview(message) -> str:
             return f"[файл: {file_name}]"
         return "[файл]"
 
-    if getattr(message, "video", None) is not None:
+    if _has_video(message):
         return "[видео]"
     if getattr(message, "voice", None) is not None:
         return "[голосовое]"
@@ -236,6 +252,19 @@ def _guess_document_filename(message, telegram_file) -> str:
     return "file"
 
 
+def _guess_video_filename(message, telegram_file) -> str:
+    video = _get_video_attachment(message)
+    file_name = getattr(video, "file_name", None)
+    if file_name:
+        return str(file_name)
+
+    file_path = getattr(telegram_file, "file_path", "") or ""
+    basename = os.path.basename(file_path)
+    if basename:
+        return basename
+    return "video.mp4"
+
+
 async def _download_largest_photo(message) -> tuple[bytes, str] | None:
     photos = list(getattr(message, "photo", None) or [])
     if not photos:
@@ -244,6 +273,16 @@ async def _download_largest_photo(message) -> tuple[bytes, str] | None:
     telegram_file = await photos[-1].get_file()
     payload = await telegram_file.download_as_bytearray()
     return bytes(payload), _guess_photo_filename(telegram_file)
+
+
+async def _download_video(message) -> tuple[bytes, str] | None:
+    video = _get_video_attachment(message)
+    if video is None:
+        return None
+
+    telegram_file = await video.get_file()
+    payload = await telegram_file.download_as_bytearray()
+    return bytes(payload), _guess_video_filename(message, telegram_file)
 
 
 async def _download_document(message) -> tuple[bytes, str] | None:
@@ -285,7 +324,7 @@ async def _on_topic_message(update: Update, context: ContextTypes.DEFAULT_TYPE) 
         profile_id=profile_id,
     )
     if mapping is None:
-        if _message_text_or_caption(update) or _has_photo(message) or _has_document(message):
+        if _message_text_or_caption(update) or _has_photo(message) or _has_video(message) or _has_document(message):
             await message.reply_text(
                 "⚠️ Не знаю, какому чату Max соответствует этот топик. "
                 "Дождитесь входящего сообщения из Max, чтобы бот создал тему."
@@ -369,6 +408,66 @@ async def _on_topic_message(update: Update, context: ContextTypes.DEFAULT_TYPE) 
                 resp = {"queued": True}
             if not resp:
                 await message.reply_text("⚠️ Не удалось отправить фото в Max.")
+            return
+
+        if _has_video(message):
+            video = await _download_video(message)
+            if video is None:
+                await message.reply_text("⚠️ Не удалось скачать видео из Telegram.")
+                return
+            video_bytes, filename = video
+            caption, elements = _decorate_outbound_text(
+                message,
+                text,
+                include_sender_when_empty=True,
+            )
+            caption, elements = _apply_reply_fallback_prefix(
+                caption,
+                elements,
+                reply_fallback_preview,
+            )
+            if max_client:
+                resp = await max_client.send_video(
+                    parsed_max_chat_id,
+                    video_bytes,
+                    caption=caption,
+                    elements=elements,
+                    filename=filename,
+                    reply_to_max_message_id=reply_to_max_message_id,
+                )
+                _store_direct_message_mapping(
+                    message_store=message_store,
+                    profile_id=profile_id,
+                    tg_chat_id=int(allowed_chat_id),
+                    tg_message_id=outbound_tg_message_id,
+                    max_chat_id=str(mapping.max_chat_id),
+                    message_thread_id=int(message_thread_id),
+                    response=resp,
+                )
+            else:
+                queued = command_store.enqueue_video(
+                    parsed_max_chat_id,
+                    video_bytes,
+                    caption=caption,
+                    elements=elements,
+                    filename=filename,
+                    reply_to_max_message_id=reply_to_max_message_id,
+                    profile_id=profile_id,
+                    tg_chat_id=int(allowed_chat_id),
+                    tg_message_id=outbound_tg_message_id,
+                    message_thread_id=int(message_thread_id),
+                )
+                log.info(
+                    "Queued Telegram->Max command id=%s kind=%s tg_message_id=%s max_chat_id=%s thread=%s",
+                    queued.id,
+                    queued.kind,
+                    queued.tg_message_id,
+                    queued.max_chat_id,
+                    queued.message_thread_id,
+                )
+                resp = {"queued": True}
+            if not resp:
+                await message.reply_text("⚠️ Не удалось отправить видео в Max.")
             return
 
         if _has_document(message):

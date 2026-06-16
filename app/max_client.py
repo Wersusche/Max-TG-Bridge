@@ -59,6 +59,11 @@ _HTTP_HEADERS = {
     "Sec-Fetch-Mode": "cors",
     "Sec-Fetch-Site": "cross-site",
 }
+_UPLOAD_HEADERS = {
+    "Origin": "https://web.max.ru",
+    "Referer": "https://web.max.ru/",
+    "User-Agent": _USER_AGENT,
+}
 _SIGNED_MEDIA_HEADERS = {
     "User-Agent": _USER_AGENT,
     "Accept": "video/webm,video/ogg,video/*;q=0.9,application/ogg;q=0.7,audio/*;q=0.6,*/*;q=0.5",
@@ -126,8 +131,10 @@ class OpCode(IntEnum):
     UPLOAD_ATTACH = 65
     EDIT_MESSAGE = 67
     PHOTO_UPLOAD_URL = 80
+    VIDEO_UPLOAD_URL = 82
     VIDEO_DOWNLOAD_URL = 83
     FILE_DOWNLOAD_URL = 88
+    ATTACH_READY = 136
     DISPATCH = 128
     AUDIO_DOWNLOAD_URL = 301
 
@@ -191,6 +198,7 @@ class MaxClient:
         self._session: aiohttp.ClientSession | None = None
         self._dispatch_counter = 0
         self._pending: dict[int, asyncio.Future] = {}
+        self._attachment_waiters: dict[str, asyncio.Event] = {}
         self._on_disconnect_cb = None
         self._message_dispatcher: MessageDispatchQueue | None = None
         self.chat_ids: list[int] = []
@@ -302,6 +310,9 @@ class MaxClient:
                             if not fut.done():
                                 fut.cancel()
                         self._pending.clear()
+                        for event in self._attachment_waiters.values():
+                            event.set()
+                        self._attachment_waiters.clear()
 
                     if self._on_disconnect_cb:
                         try:
@@ -363,6 +374,8 @@ class MaxClient:
                     msg = self._parse_message(payload)
                     if msg is not None and ((not self.chat_ids) or (msg.chat_id in self.chat_ids)):
                         await self._dispatch_message(msg)
+            elif op == OpCode.ATTACH_READY:
+                self._notify_attachment_ready(payload)
             elif op in (OpCode.HEARTBEAT_PING,):
                 log.debug("Heartbeat op=%s", op)
             elif cmd not in (1, 3):
@@ -478,6 +491,31 @@ class MaxClient:
             reply_to_max_message_id=reply_to_max_message_id,
         )
 
+    async def send_video(
+        self,
+        chat_id,
+        data: bytes,
+        caption: str = "",
+        elements=None,
+        filename: str = "video.mp4",
+        reply_to_max_message_id: str | None = None,
+    ) -> dict:
+        """Upload a video and send it to a Max chat."""
+        if not data:
+            log.warning("send_video(chat=%s) skipped: empty payload", chat_id)
+            return {}
+
+        attach = await self.upload_video(chat_id, data, filename=filename)
+        if not attach:
+            return {}
+        return await self.send_message(
+            chat_id,
+            caption,
+            elements,
+            attaches=[attach],
+            reply_to_max_message_id=reply_to_max_message_id,
+        )
+
     async def upload_photo(self, chat_id, data: bytes, filename: str = "photo.jpg") -> dict:
         """Upload photo bytes to Max and return attach payload for send_message."""
         upload_info = await self.cmd(OpCode.PHOTO_UPLOAD_URL, {"count": 1})
@@ -546,6 +584,52 @@ class MaxClient:
             log.warning("Document upload payload missing token for chat=%s: %s", chat_id, response_payload)
         return attach
 
+    async def upload_video(
+        self,
+        chat_id,
+        data: bytes,
+        filename: str = "video.mp4",
+        *,
+        wait_timeout: float = 120.0,
+    ) -> dict:
+        """Upload video bytes to Max and return attach payload for send_message."""
+        upload_info = await self.cmd(OpCode.VIDEO_UPLOAD_URL, {"count": 1})
+        upload_error = self._extract_cmd_error(upload_info)
+        if upload_error is not None:
+            log.warning("Video upload URL request failed for chat=%s: %s", chat_id, upload_error)
+            return {}
+
+        info_list = upload_info.get("info") if isinstance(upload_info, dict) else None
+        info = info_list[0] if isinstance(info_list, list) and info_list and isinstance(info_list[0], dict) else {}
+        upload_url = info.get("url")
+        video_id = info.get("videoId")
+        token = info.get("token")
+        if not upload_url or video_id in (None, "") or not token:
+            log.warning("Video upload URL response incomplete for chat=%s: %s", chat_id, upload_info)
+            return {}
+
+        waiter_key = f"video:{video_id}"
+        event = self._register_attachment_waiter(waiter_key)
+        try:
+            uploaded = await self._upload_raw_bytes(
+                upload_url,
+                data,
+                filename=filename,
+                timeout_seconds=300,
+            )
+            if not uploaded:
+                return {}
+            if not await self._wait_for_attachment_ready(event, timeout=wait_timeout):
+                log.warning("Video attachment readiness push missing for chat=%s videoId=%s", chat_id, video_id)
+        finally:
+            self._attachment_waiters.pop(waiter_key, None)
+
+        return {
+            "_type": "VIDEO",
+            "videoId": video_id,
+            "token": token,
+        }
+
     async def _send_document_attach(
         self,
         chat_id,
@@ -583,6 +667,34 @@ class MaxClient:
         log.warning("Document attachment still not ready for chat=%s after %d attempts", chat_id, len(_DOCUMENT_READY_RETRY_DELAYS) + 1)
         return {}
 
+    def _register_attachment_waiter(self, key: str) -> asyncio.Event:
+        event = asyncio.Event()
+        self._attachment_waiters[key] = event
+        return event
+
+    def _notify_attachment_ready(self, payload: Any) -> None:
+        if not isinstance(payload, dict):
+            return
+
+        keys: list[str] = []
+        if payload.get("fileId") not in (None, ""):
+            keys.append(f"file:{payload['fileId']}")
+        if payload.get("videoId") not in (None, ""):
+            keys.append(f"video:{payload['videoId']}")
+
+        for key in keys:
+            event = self._attachment_waiters.get(key)
+            if event is not None:
+                event.set()
+
+    @staticmethod
+    async def _wait_for_attachment_ready(event: asyncio.Event, *, timeout: float) -> bool:
+        try:
+            await asyncio.wait_for(event.wait(), timeout=timeout)
+            return True
+        except asyncio.TimeoutError:
+            return False
+
     async def _request_upload_url(self, upload_type: str) -> dict:
         session = getattr(self, "_session", None)
         close_after = False
@@ -613,6 +725,45 @@ class MaxClient:
             if close_after:
                 await session.close()
         return {}
+
+    async def _upload_raw_bytes(
+        self,
+        url: str,
+        data: bytes,
+        *,
+        filename: str,
+        timeout_seconds: float = 120.0,
+    ) -> bool:
+        session = getattr(self, "_session", None)
+        close_after = False
+        if session is None or session.closed:
+            session = aiohttp.ClientSession(headers=_BROWSER_HEADERS)
+            close_after = True
+
+        size = len(data)
+        headers = {
+            **_UPLOAD_HEADERS,
+            "Content-Disposition": f"attachment; filename={filename}",
+            "Content-Length": str(size),
+            "Content-Range": f"0-{max(size - 1, 0)}/{size}",
+        }
+        try:
+            async with session.post(
+                url,
+                headers=headers,
+                data=data,
+                timeout=aiohttp.ClientTimeout(total=timeout_seconds),
+            ) as resp:
+                if 200 <= resp.status < 300:
+                    return True
+                body = await resp.text(errors="ignore")
+                log.warning("Raw upload failed %s - HTTP %d: %s", url[:120], resp.status, body[:500])
+        except Exception:
+            log.exception("Raw upload error: %s", url[:120])
+        finally:
+            if close_after:
+                await session.close()
+        return False
 
     def _platform_api_headers(self) -> dict[str, str]:
         return {

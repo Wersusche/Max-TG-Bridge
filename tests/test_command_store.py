@@ -109,6 +109,39 @@ def test_enqueue_document_lease_and_ack(tmp_path):
     store.close()
 
 
+def test_enqueue_video_lease_and_ack(tmp_path):
+    store = _make_store(tmp_path)
+    queued = store.enqueue_video(
+        42,
+        b"video-bytes",
+        caption="clip",
+        filename="clip.mp4",
+        reply_to_max_message_id="max-1",
+        tg_chat_id=-100,
+        tg_message_id=7004,
+        message_thread_id=58,
+    )
+
+    leased = store.lease_next()
+
+    assert leased is not None
+    assert leased.id == queued.id
+    assert leased.max_chat_id == "42"
+    assert leased.kind == "video"
+    assert leased.text == "clip"
+    assert leased.filename == "clip.mp4"
+    assert leased.attachment == b"video-bytes"
+    assert leased.reply_to_max_message_id == "max-1"
+    assert leased.tg_chat_id == -100
+    assert leased.tg_message_id == 7004
+    assert leased.message_thread_id == 58
+    assert leased.attempt_count == 1
+
+    store.ack(leased.id)
+    assert store.count() == 0
+    store.close()
+
+
 def test_mark_failed_requeues_then_dead_letters_after_max_attempts(tmp_path):
     store = _make_store(tmp_path)
     queued = store.enqueue(42, "hello")

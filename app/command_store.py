@@ -279,6 +279,34 @@ class CommandStore:
             message_thread_id=message_thread_id,
         )
 
+    def enqueue_video(
+        self,
+        max_chat_id: Any,
+        video: bytes,
+        caption: str = "",
+        elements: list[dict[str, Any]] | None = None,
+        filename: str = "video.mp4",
+        *,
+        profile_id: str = DEFAULT_PROFILE_ID,
+        reply_to_max_message_id: Any | None = None,
+        tg_chat_id: int | None = None,
+        tg_message_id: int | None = None,
+        message_thread_id: int | None = None,
+    ) -> MaxCommand:
+        return self.enqueue_attachment(
+            max_chat_id,
+            kind="video",
+            attachment=video,
+            text=caption,
+            elements=elements,
+            filename=filename,
+            profile_id=profile_id,
+            reply_to_max_message_id=reply_to_max_message_id,
+            tg_chat_id=tg_chat_id,
+            tg_message_id=tg_message_id,
+            message_thread_id=message_thread_id,
+        )
+
     def enqueue_attachment(
         self,
         max_chat_id: Any,

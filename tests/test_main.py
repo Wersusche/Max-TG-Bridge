@@ -144,6 +144,44 @@ async def test_relay_command_loop_sends_document_and_acks():
 
 
 @pytest.mark.asyncio
+async def test_relay_command_loop_sends_video_and_acks():
+    relay_client = MagicMock()
+    relay_client.pull_command = AsyncMock(
+        side_effect=[
+            MaxCommand(
+                id=4,
+                max_chat_id="42",
+                kind="video",
+                text="caption",
+                filename="clip.mp4",
+                attachment=b"video-bytes",
+            ),
+            asyncio.CancelledError(),
+        ]
+    )
+    relay_client.ack_command = AsyncMock(return_value=None)
+    relay_client.fail_command = AsyncMock(return_value={"ok": True, "attempt_count": 1, "dead_lettered": False})
+    relay_client.upsert_message_mapping = AsyncMock(return_value=None)
+
+    max_client = MagicMock()
+    max_client.send_video = AsyncMock(return_value={"ok": True})
+
+    with pytest.raises(asyncio.CancelledError):
+        await _relay_command_loop(relay_client, max_client)
+
+    max_client.send_video.assert_awaited_once_with(
+        42,
+        b"video-bytes",
+        caption="caption",
+        elements=[],
+        filename="clip.mp4",
+        reply_to_max_message_id=None,
+    )
+    relay_client.upsert_message_mapping.assert_not_called()
+    relay_client.ack_command.assert_awaited_once_with(4)
+
+
+@pytest.mark.asyncio
 async def test_relay_command_loop_does_not_ack_failed_document_send():
     relay_client = MagicMock()
     relay_client.pull_command = AsyncMock(

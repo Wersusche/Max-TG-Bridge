@@ -108,11 +108,17 @@ class TestOpCode:
     def test_edit_message(self):
         assert OpCode.EDIT_MESSAGE == 67
 
+    def test_video_upload_url(self):
+        assert OpCode.VIDEO_UPLOAD_URL == 82
+
     def test_video_download_url(self):
         assert OpCode.VIDEO_DOWNLOAD_URL == 83
 
     def test_file_download_url(self):
         assert OpCode.FILE_DOWNLOAD_URL == 88
+
+    def test_attach_ready(self):
+        assert OpCode.ATTACH_READY == 136
 
     def test_audio_download_url(self):
         assert OpCode.AUDIO_DOWNLOAD_URL == 301
@@ -419,6 +425,29 @@ class TestSendHelpers:
             "hello",
             [{"type": "STRONG"}],
             {"_type": "FILE", "fileToken": "abc", "name": "report.pdf"},
+            reply_to_max_message_id=None,
+        )
+
+    @pytest.mark.asyncio
+    async def test_send_video_uploads_and_sends_attach(self):
+        client = MaxClient(token="tok", device_id="dev")
+        client.upload_video = AsyncMock(return_value={"_type": "VIDEO", "videoId": 77, "token": "video-token"})
+        client.send_message = AsyncMock(return_value={"ok": True})
+
+        await client.send_video(
+            42,
+            b"video-bytes",
+            caption="hello",
+            elements=[{"type": "STRONG"}],
+            filename="clip.mp4",
+        )
+
+        client.upload_video.assert_awaited_once_with(42, b"video-bytes", filename="clip.mp4")
+        client.send_message.assert_awaited_once_with(
+            42,
+            "hello",
+            [{"type": "STRONG"}],
+            attaches=[{"_type": "VIDEO", "videoId": 77, "token": "video-token"}],
             reply_to_max_message_id=None,
         )
 
@@ -1390,6 +1419,46 @@ class TestSendHelpers:
             filename="pic.jpg",
             content_type="image/jpeg",
         )
+
+    @pytest.mark.asyncio
+    async def test_upload_video_uses_opcode_raw_post_and_waits_for_ready(self):
+        client = MaxClient(token="tok", device_id="dev")
+        client.cmd = AsyncMock(
+            return_value={
+                "info": [
+                    {
+                        "url": "https://upload.example/video",
+                        "videoId": 77,
+                        "token": "video-token",
+                    }
+                ]
+            }
+        )
+        client._session = _FakeSession(_FakeResponse(status=200))
+        client._wait_for_attachment_ready = AsyncMock(return_value=True)
+
+        payload = await client.upload_video(42, b"video-bytes", filename="clip.mp4", wait_timeout=5)
+
+        assert payload == {"_type": "VIDEO", "videoId": 77, "token": "video-token"}
+        client.cmd.assert_awaited_once_with(OpCode.VIDEO_UPLOAD_URL, {"count": 1})
+        url, kwargs = client._session.calls[0]
+        assert url == "https://upload.example/video"
+        assert kwargs["data"] == b"video-bytes"
+        assert kwargs["headers"]["Content-Disposition"] == "attachment; filename=clip.mp4"
+        assert kwargs["headers"]["Content-Length"] == str(len(b"video-bytes"))
+        assert kwargs["headers"]["Content-Range"] == f"0-{len(b'video-bytes') - 1}/{len(b'video-bytes')}"
+        client._wait_for_attachment_ready.assert_awaited_once()
+        assert client._wait_for_attachment_ready.await_args.kwargs["timeout"] == 5
+        assert client._attachment_waiters == {}
+
+    @pytest.mark.asyncio
+    async def test_handle_attach_ready_wakes_video_waiter(self):
+        client = MaxClient(token="tok", device_id="dev")
+        event = client._register_attachment_waiter("video:77")
+
+        await client._handle({"opcode": OpCode.ATTACH_READY, "payload": {"videoId": 77}})
+
+        assert event.is_set()
 
     def test_extract_sent_message_id_prefers_nested_message_payload(self):
         assert MaxClient.extract_sent_message_id({"message": {"id": "max-7"}, "id": "outer"}) == "max-7"

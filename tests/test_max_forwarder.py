@@ -607,6 +607,89 @@ async def test_forward_max_video_hydrates_video_from_websocket_lookup():
 
 
 @pytest.mark.asyncio
+async def test_forward_max_video_sends_websocket_url_before_downloading_bytes():
+    sender = _make_media_sender()
+    resolver = _make_resolver()
+    client = SimpleNamespace(
+        fetch_video_download_url=AsyncMock(return_value="https://cdn.example/clip.mp4"),
+        resolve_video_attachment=AsyncMock(return_value=VideoDownloadOutcome(video_bytes=b"video-bytes")),
+        download_file=AsyncMock(return_value=b"unused"),
+    )
+
+    msg = MaxMessage(
+        chat_id=42,
+        sender_id=7,
+        text="",
+        message_id="max-video-url",
+        attaches=[
+            {
+                "_type": "VIDEO",
+                "videoId": 77,
+                "token": "video-token",
+            }
+        ],
+    )
+
+    await forward_max_message(
+        msg,
+        client=client,
+        sender=sender,
+        resolver=resolver,
+    )
+
+    client.fetch_video_download_url.assert_awaited_once_with(
+        video_id=77,
+        chat_id=42,
+        message_id="max-video-url",
+        token="video-token",
+    )
+    sender.send_video.assert_awaited_once()
+    assert sender.send_video.await_args.args[0] == "https://cdn.example/clip.mp4"
+    client.download_file.assert_not_awaited()
+    client.resolve_video_attachment.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_forward_max_video_falls_back_to_bytes_when_url_send_fails():
+    sender = _make_media_sender()
+    media_result = SimpleNamespace(message_id=7002)
+    sender.send_video = AsyncMock(side_effect=[None, media_result])
+    resolver = _make_resolver()
+    client = SimpleNamespace(
+        fetch_video_download_url=AsyncMock(return_value="https://cdn.example/clip.mp4"),
+        resolve_video_attachment=AsyncMock(return_value=VideoDownloadOutcome(video_bytes=b"resolved-video")),
+        download_file=AsyncMock(return_value=b"video-bytes"),
+    )
+
+    msg = MaxMessage(
+        chat_id=42,
+        sender_id=7,
+        text="",
+        message_id="max-video-url-fallback",
+        attaches=[
+            {
+                "_type": "VIDEO",
+                "videoId": 77,
+                "token": "video-token",
+            }
+        ],
+    )
+
+    await forward_max_message(
+        msg,
+        client=client,
+        sender=sender,
+        resolver=resolver,
+    )
+
+    assert sender.send_video.await_count == 2
+    assert sender.send_video.await_args_list[0].args[0] == "https://cdn.example/clip.mp4"
+    assert sender.send_video.await_args_list[1].args[0] == b"video-bytes"
+    client.download_file.assert_awaited_once_with("https://cdn.example/clip.mp4")
+    client.resolve_video_attachment.assert_not_awaited()
+
+
+@pytest.mark.asyncio
 async def test_forward_max_unsupported_video_uses_websocket_lookup():
     sender = _make_media_sender()
     resolver = _make_resolver()
