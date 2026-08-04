@@ -56,20 +56,20 @@ def _decorate_outbound_text(
 ) -> tuple[str, list[dict]]:
     text = text or ""
     elements: list[dict] = []
-    if message.chat.type in [telegram.constants.ChatType.GROUP, telegram.constants.ChatType.SUPERGROUP]:
-        sender_name = message.from_user.full_name if message.from_user else "Telegram"
-        prefix = f"\U0001F4AC {sender_name}:"
-        elements = [
-            {
-                "type": "STRONG",
-                "length": len(sender_name) + 1,
-                "from": 2,
-            }
-        ]
-        if text:
-            return f"{prefix}\n{text}", elements
-        if include_sender_when_empty:
-            return prefix, elements
+    # if message.chat.type in [telegram.constants.ChatType.GROUP, telegram.constants.ChatType.SUPERGROUP]:
+    #     sender_name = message.from_user.full_name if message.from_user else "Telegram"
+    #     prefix = f"\U0001F4AC {sender_name}:"
+    #     elements = [
+    #         {
+    #             "type": "STRONG",
+    #             "length": len(sender_name) + 1,
+    #             "from": 2,
+    #         }
+    #     ]
+    #     if text:
+    #         return f"{prefix}\n{text}", elements
+    #     if include_sender_when_empty:
+    #         return prefix, elements
     return text, elements
 
 
