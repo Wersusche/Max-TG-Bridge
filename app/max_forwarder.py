@@ -1099,7 +1099,7 @@ async def forward_max_message(
 
     sender_name = await resolver.resolve_user(msg.sender_id)
     is_dm = resolver.is_dm(msg.chat_id)
-    chat_name = resolver.chat_name(msg.chat_id)
+    chat_name = await resolver.resolve_chat(msg.chat_id)
     sender_label = escape(sender_name)
     chat_label = escape(chat_name)
     header_text = _header(msg, sender_label, chat_label, is_dm)

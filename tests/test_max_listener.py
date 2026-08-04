@@ -166,6 +166,7 @@ class TestTopicRouting:
 
         resolver = MagicMock()
         resolver.resolve_user = AsyncMock(return_value="Alice")
+        resolver.resolve_chat = AsyncMock(return_value="Max Group")
         resolver.is_dm.return_value = is_dm
         resolver.chat_name.return_value = "Max Group"
         resolver.load_snapshot.return_value = []
@@ -239,6 +240,7 @@ class TestRelayBatching:
 
         resolver = MagicMock()
         resolver.resolve_user = AsyncMock(return_value="Alice")
+        resolver.resolve_chat = AsyncMock(return_value="Max Group")
         resolver.is_dm.return_value = is_dm
         resolver.chat_name.return_value = "Max Group"
         resolver.load_snapshot.return_value = []

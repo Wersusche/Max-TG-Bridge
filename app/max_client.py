@@ -378,6 +378,14 @@ class MaxClient:
         log.info("fetch_contacts(%s) -> keys: %s", contact_ids, list(resp.keys()))
         return resp
 
+    async def fetch_chat(self, chat_id: Any) -> dict:
+        """Fetch chat info via WS opcode 48. Returns raw response payload."""
+        resp = await self.cmd(OpCode.CHAT_GET, {"chatId": chat_id})
+        if self.debug:
+            self._dump_json("chat_response.json", resp)
+        log.info("fetch_chat(%s) -> keys: %s", chat_id, list(resp.keys()))
+        return resp
+
     async def _send_message_request(
         self,
         chat_id,

@@ -27,6 +27,22 @@ class ContactResolver:
         normalized_chat_id = self._normalize_id(chat_id)
         return self.chats.get(normalized_chat_id, str(normalized_chat_id))
 
+    async def resolve_chat(self, chat_id: Any) -> str:
+        """Resolve chat ID to name, fetching from Max if not cached."""
+        normalized_chat_id = self._normalize_id(chat_id)
+        if normalized_chat_id in self.chats:
+            return self.chats[normalized_chat_id]
+        if self._is_fetch_failed(normalized_chat_id):
+            return str(normalized_chat_id)
+
+        fetch_succeeded = await self._ws_fetch_chat(normalized_chat_id)
+
+        if normalized_chat_id in self.chats:
+            return self.chats[normalized_chat_id]
+        if fetch_succeeded:
+            self._mark_fetch_failed(normalized_chat_id)
+        return str(normalized_chat_id)
+
     def is_dm(self, chat_id: Any) -> bool:
         normalized_chat_id = self._normalize_id(chat_id)
         return self.chat_types.get(normalized_chat_id) == "DIALOG"
@@ -128,6 +144,35 @@ class ContactResolver:
         except Exception:
             log.exception("Failed to fetch contacts via WS")
             return False
+
+    async def _ws_fetch_chat(self, chat_id: Any) -> bool:
+        if not self._client:
+            return False
+        try:
+            resp = await self._client.fetch_chat(chat_id)
+            self._parse_chat_response(resp, chat_id)
+            return True
+        except Exception:
+            log.exception("Failed to fetch chat via WS for chat_id=%s", chat_id)
+            return False
+
+    def _parse_chat_response(self, resp: dict, chat_id: Any) -> None:
+        """Parse the response from opcode 48 (CHAT_GET)."""
+        if not resp:
+            return
+
+        chat = resp.get("chat")
+        if not isinstance(chat, dict):
+            return
+
+        title = chat.get("title")
+        if title:
+            self.chats[chat_id] = title
+            log.info("Resolved chat %s → %s", chat_id, title)
+
+        chat_type = chat.get("type")
+        if chat_type:
+            self.chat_types[chat_id] = chat_type
 
     def _parse_contacts_response(self, resp: dict) -> None:
         """Parse the response from opcode 32 (CONTACT_GET)."""

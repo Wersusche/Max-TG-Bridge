@@ -78,6 +78,7 @@ async def test_dual_node_text_flow_roundtrip(tmp_path):
     try:
         resolver = MagicMock()
         resolver.resolve_user = AsyncMock(return_value="Alice")
+        resolver.resolve_chat = AsyncMock(return_value="Alice")
         resolver.is_dm.return_value = True
         resolver.chat_name.return_value = "Alice"
         resolver.load_snapshot.return_value = []
@@ -152,6 +153,7 @@ async def test_dual_node_photo_flow_roundtrip(tmp_path):
     try:
         resolver = MagicMock()
         resolver.resolve_user = AsyncMock(return_value="Alice")
+        resolver.resolve_chat = AsyncMock(return_value="Alice")
         resolver.is_dm.return_value = True
         resolver.chat_name.return_value = "Alice"
         resolver.load_snapshot.return_value = []
@@ -233,6 +235,7 @@ async def test_dual_node_max_reply_uses_native_telegram_reply(tmp_path):
     try:
         resolver = MagicMock()
         resolver.resolve_user = AsyncMock(return_value="Alice")
+        resolver.resolve_chat = AsyncMock(return_value="Alice")
         resolver.is_dm.return_value = True
         resolver.chat_name.return_value = "Alice"
         resolver.load_snapshot.return_value = []
@@ -384,6 +387,7 @@ async def test_dual_node_telegram_reply_roundtrip_becomes_native_reply_both_ways
     try:
         resolver = MagicMock()
         resolver.resolve_user = AsyncMock(return_value="Alice")
+        resolver.resolve_chat = AsyncMock(return_value="Alice")
         resolver.is_dm.return_value = True
         resolver.chat_name.return_value = "Alice"
         resolver.load_snapshot.return_value = []
@@ -526,6 +530,7 @@ async def test_dual_node_profiles_keep_same_max_chat_id_separate(tmp_path):
     try:
         resolver = MagicMock()
         resolver.resolve_user = AsyncMock(return_value="Alice")
+        resolver.resolve_chat = AsyncMock(return_value="Alice")
         resolver.is_dm.return_value = True
         resolver.chat_name.return_value = "Alice"
         resolver.load_snapshot.return_value = []

@@ -25,6 +25,7 @@ def _make_sender(*, message_ids: list[int]):
 def _make_resolver():
     return SimpleNamespace(
         resolve_user=AsyncMock(return_value="Alice"),
+        resolve_chat=AsyncMock(return_value="Alice"),
         is_dm=lambda chat_id: True,
         chat_name=lambda chat_id: "Alice",
     )
