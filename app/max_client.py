@@ -15,6 +15,7 @@ from urllib.parse import parse_qsl, quote, unquote, urlparse
 import aiohttp
 
 from app.max_dispatcher import MessageDispatchQueue
+from app.max_protocol import decode_packet, encode_packet
 
 log = logging.getLogger(__name__)
 
@@ -179,7 +180,7 @@ class VideoInfoLookupResult:
 
 
 class MaxClient:
-    WS_URL = "wss://ws-api.oneme.ru/websocket"
+    WS_URL = "wss://api.oneme.ru/websocket"
     HEARTBEAT_SEC = 30
     RECONNECT_SEC = 5
     DISPATCH_QUEUE_SIZE = 128
@@ -228,10 +229,10 @@ class MaxClient:
             "opcode": opcode,
             "payload": payload,
         }
-        self._seq += 1
-        raw = json.dumps(pkt, ensure_ascii=False)
-        log.debug(">>> SEND op=%d seq=%d | %s", opcode, seq, raw[:800])
-        await self._ws.send_str(raw)
+        self._seq = (self._seq + 1) % 32768
+        raw = encode_packet(pkt)
+        log.debug(">>> SEND op=%d seq=%d bytes=%d", opcode, seq, len(raw))
+        await self._ws.send_bytes(raw)
         return seq
 
     async def cmd(self, opcode: int, payload: dict, timeout: float = 10) -> dict:
@@ -294,11 +295,14 @@ class MaxClient:
                             self._heartbeat_task = asyncio.create_task(self._heartbeat_loop())
 
                             async for msg in ws:
-                                if msg.type == aiohttp.WSMsgType.TEXT:
+                                if msg.type == aiohttp.WSMsgType.BINARY:
+                                    await self._handle(decode_packet(msg.data))
+                                elif msg.type == aiohttp.WSMsgType.TEXT:
                                     await self._handle(json.loads(msg.data))
                                 elif msg.type in (aiohttp.WSMsgType.CLOSED, aiohttp.WSMsgType.ERROR):
                                     log.warning("WebSocket closed/error: %s", msg.type)
                                     break
+                            log.warning("WebSocket disconnected: close_code=%s", ws.close_code)
 
                     except Exception:
                         log.exception("Connection error")
@@ -343,11 +347,19 @@ class MaxClient:
                 fut.set_result(self._wrap_cmd_error(payload))
             log.warning("<<< ERROR op=%-4s seq=%s | %s", op, seq, payload)
         else:
-            payload_preview = json.dumps(payload, ensure_ascii=False)
+            payload_preview = json.dumps(payload, ensure_ascii=False, default=str)
             if len(payload_preview) > 3000:
                 payload_preview = payload_preview[:3000] + "..."
 
-            if op == OpCode.HANDSHAKE and cmd == 1:
+            if cmd == 3 and op in (OpCode.HANDSHAKE, OpCode.AUTH_SNAPSHOT):
+                log.error("MAX connection rejected: op=%s error=%s", op, payload.get("error", payload.get("code", "unknown")))
+                if self._ws:
+                    await self._ws.close()
+            elif op == OpCode.LOGOUT:
+                log.warning("MAX session closed by server")
+                if self._ws:
+                    await self._ws.close()
+            elif op == OpCode.HANDSHAKE and cmd == 1:
                 log.info("Handshake OK -> sending auth token...")
                 await self._send(
                     OpCode.AUTH_SNAPSHOT,
@@ -358,7 +370,12 @@ class MaxClient:
                     },
                 )
             elif op == OpCode.AUTH_SNAPSHOT and cmd == 1:
-                self._my_id = payload.get("profile", {}).get("id")
+                profile = payload.get("profile", {})
+                if isinstance(profile.get("contact"), dict):
+                    # Keep the flat profile shape expected by existing resolvers.
+                    profile = {**profile, **profile["contact"]}
+                    payload = {**payload, "profile": profile}
+                self._my_id = profile.get("id")
                 log.info("Authorized! my_id=%s", self._my_id)
                 if self.debug:
                     self._dump_json("snapshot.json", payload)
@@ -1732,7 +1749,7 @@ class MaxClient:
         path = os.path.join(DEBUG_DIR, filename)
         try:
             with open(path, "w", encoding="utf-8") as f:
-                json.dump(data, f, ensure_ascii=False, indent=2)
+                json.dump(data, f, ensure_ascii=False, indent=2, default=str)
             log.info("Dumped %s (%d bytes)", path, os.path.getsize(path))
         except Exception:
             log.exception("Failed to dump %s", path)
